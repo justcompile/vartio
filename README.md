@@ -45,9 +45,9 @@ Flags:
 - `--rate` — Ingestion cost per GB in EUR (default `2.50`)
 - `--export-config` — Optional path to write a YAML gateway policy file (e.g. `vartio-policy.yaml`)
 
-### 2. Passively tap local OTLP/HTTP JSON logs
+### 2. Passively tap local OTLP/HTTP logs
 
-Listen locally on `127.0.0.1:4318` (`/v1/logs` for OTLP/HTTP JSON, or `/` for JSON/NDJSON) for a sampling window (or press `Ctrl+C` early to render the report immediately):
+Listen locally on `127.0.0.1:4318` (`/v1/logs` for OTLP/HTTP Protobuf or JSON with optional gzip, or `/` for JSON/NDJSON) for a sampling window (or press `Ctrl+C` early to render the report immediately):
 
 ```bash
 vartio tap --otlp-port 4318 --duration 5m --rate 2.50

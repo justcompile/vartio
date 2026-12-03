@@ -95,7 +95,7 @@ func RenderAuditReport(report AuditReport) {
 	} else {
 		for _, f := range report.Findings {
 			line := fmt.Sprintf("  %s: %d occurrences (service: %s)", piiLabel(f.Type), f.Count, f.Service)
-			if f.Type == PIIHetu || f.Type == PIIYTunnus || f.Type == PIIJWT {
+			if f.Type == PIIHetu || f.Type == PIIYTunnus || f.Type == PIIJWT || f.Type == PIIIBAN || f.Type == PIICreditCard {
 				lipgloss.Println(critStyle.Render("  [HIGH] " + strings.TrimSpace(line)))
 			} else {
 				lipgloss.Println(warnStyle.Render("  [WARN] " + strings.TrimSpace(line)))
@@ -119,6 +119,10 @@ func piiLabel(t PIIType) string {
 		return "Unmasked IPv4 addresses"
 	case PIIJWT:
 		return "Unredacted JWT tokens"
+	case PIIIBAN:
+		return "Valid Finnish IBANs"
+	case PIICreditCard:
+		return "Credit card numbers"
 	default:
 		return string(t)
 	}

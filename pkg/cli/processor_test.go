@@ -92,4 +92,55 @@ func TestProcessLogEvent(t *testing.T) {
 			t.Fatalf("expected nested JWT to be redacted, got %v", authMap["note"])
 		}
 	})
+
+	t.Run("detects Finnish IBAN, Luhn credit card, and oversized payload", func(t *testing.T) {
+		ev := map[string]any{
+			"service": "billing",
+			"message": "Paid via FI21 1234 5600 0007 85 and card 4111111111111111",
+		}
+		res := InspectLogEvent(ev)
+		if !res.Keep {
+			t.Fatal("expected normal-sized billing event to be kept")
+		}
+		if res.PIICounts[PIIIBAN] != 1 {
+			t.Fatalf("expected 1 IBAN detection, got %d", res.PIICounts[PIIIBAN])
+		}
+		if res.PIICounts[PIICreditCard] != 1 {
+			t.Fatalf("expected 1 credit card detection, got %d", res.PIICounts[PIICreditCard])
+		}
+
+		bigEv := map[string]any{
+			"service": "dump",
+			"message": strings.Repeat("x", oversizedPayloadBytes+100),
+		}
+		bigRes := InspectLogEvent(bigEv)
+		if bigRes.Keep || bigRes.NoiseReason != "oversized_payload" {
+			t.Fatalf("expected oversized_payload noise, got keep=%v reason=%q", bigRes.Keep, bigRes.NoiseReason)
+		}
+	})
+}
+
+func BenchmarkInspectLogEventClean(b *testing.B) {
+	ev := map[string]any{
+		"service":     "checkout",
+		"status_code": 200,
+		"latency_ms":  12,
+		"message":     "Order processed successfully",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		InspectLogEvent(ev)
+	}
+}
+
+func BenchmarkInspectLogEventPII(b *testing.B) {
+	ev := map[string]any{
+		"service":   "onboarding",
+		"client_ip": "192.168.1.45",
+		"message":   "User mikko@example.fi verified HETU 131052-308T and IBAN FI2112345600000785",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		InspectLogEvent(ev)
+	}
 }

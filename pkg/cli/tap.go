@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,9 +13,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type TapOptions struct {
@@ -70,7 +76,7 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	}()
 
 	start := time.Now()
-	fmt.Fprintf(os.Stderr, "Listening for OTLP/HTTP JSON logs on http://%s/v1/logs for %s (Ctrl+C to stop early)...\n", addr, opts.Duration)
+	fmt.Fprintf(os.Stderr, "Listening for OTLP/HTTP logs (Protobuf & JSON) on http://%s/v1/logs for %s (Ctrl+C to stop early)...\n", addr, opts.Duration)
 
 	select {
 	case err := <-errCh:
@@ -106,13 +112,19 @@ func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 		}
 		defer r.Body.Close()
 
-		body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20)) // 10 MiB max per request
+		body, err := readTapBody(r)
 		if err != nil {
-			http.Error(w, "failed to read body", http.StatusBadRequest)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
-		events, err := parseTapPayload(body)
+		isProto := isProtobufContentType(r.Header.Get("Content-Type"))
+		var events []map[string]any
+		if isProto {
+			events, err = parseOTLPProtobuf(body)
+		} else {
+			events, err = parseTapPayload(body)
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -124,6 +136,18 @@ func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 		}
 		mu.Unlock()
 
+		if isProto {
+			respBytes, err := proto.Marshal(&collectorlogspb.ExportLogsServiceResponse{})
+			if err != nil {
+				http.Error(w, "failed to encode protobuf response", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-protobuf")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(respBytes)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
@@ -132,6 +156,115 @@ func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 	mux.HandleFunc("/v1/logs", ingest)
 	mux.HandleFunc("/", ingest)
 	return mux
+}
+
+func readTapBody(r *http.Request) ([]byte, error) {
+	const maxBodyBytes = 10 << 20 // 10 MiB
+	var reader io.Reader = io.LimitReader(r.Body, maxBodyBytes)
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(reader)
+		if err != nil {
+			return nil, fmt.Errorf("invalid gzip body: %w", err)
+		}
+		defer gz.Close()
+		reader = io.LimitReader(gz, maxBodyBytes)
+	}
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read body: %w", err)
+	}
+	return body, nil
+}
+
+func isProtobufContentType(ct string) bool {
+	ct = strings.ToLower(ct)
+	return strings.Contains(ct, "application/x-protobuf") || strings.Contains(ct, "application/protobuf")
+}
+
+func parseOTLPProtobuf(body []byte) ([]map[string]any, error) {
+	var req collectorlogspb.ExportLogsServiceRequest
+	if err := proto.Unmarshal(body, &req); err != nil {
+		return nil, fmt.Errorf("invalid OTLP protobuf payload: %w", err)
+	}
+
+	var out []map[string]any
+	for _, rl := range req.GetResourceLogs() {
+		service := ""
+		resourceAttrs := make(map[string]any)
+		for _, attr := range rl.GetResource().GetAttributes() {
+			if val, ok := anyValueToGo(attr.GetValue()); ok {
+				if attr.GetKey() == "service.name" {
+					service = fmt.Sprint(val)
+				} else {
+					resourceAttrs[attr.GetKey()] = val
+				}
+			}
+		}
+
+		for _, sl := range rl.GetScopeLogs() {
+			for _, lr := range sl.GetLogRecords() {
+				ev := make(map[string]any, len(resourceAttrs)+len(lr.GetAttributes())+4)
+				for k, v := range resourceAttrs {
+					ev[k] = v
+				}
+				if service != "" {
+					ev["service"] = service
+				}
+				if lr.GetTimeUnixNano() > 0 {
+					ev["timestamp"] = time.Unix(0, int64(lr.GetTimeUnixNano())).UTC().Format(time.RFC3339Nano)
+				}
+				if sev := lr.GetSeverityText(); sev != "" {
+					ev["level"] = sev
+				} else if lr.GetSeverityNumber() != 0 {
+					ev["level"] = lr.GetSeverityNumber().String()
+				}
+				if msg, ok := anyValueToGo(lr.GetBody()); ok {
+					ev["message"] = msg
+				}
+				for _, attr := range lr.GetAttributes() {
+					if val, ok := anyValueToGo(attr.GetValue()); ok {
+						ev[attr.GetKey()] = val
+					}
+				}
+				out = append(out, ev)
+			}
+		}
+	}
+	return out, nil
+}
+
+func anyValueToGo(v *commonpb.AnyValue) (any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch val := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return val.StringValue, true
+	case *commonpb.AnyValue_IntValue:
+		return val.IntValue, true
+	case *commonpb.AnyValue_DoubleValue:
+		return val.DoubleValue, true
+	case *commonpb.AnyValue_BoolValue:
+		return val.BoolValue, true
+	case *commonpb.AnyValue_ArrayValue:
+		arr := make([]any, 0, len(val.ArrayValue.GetValues()))
+		for _, elem := range val.ArrayValue.GetValues() {
+			if converted, ok := anyValueToGo(elem); ok {
+				arr = append(arr, converted)
+			}
+		}
+		return arr, true
+	case *commonpb.AnyValue_KvlistValue:
+		m := make(map[string]any, len(val.KvlistValue.GetValues()))
+		for _, kv := range val.KvlistValue.GetValues() {
+			if converted, ok := anyValueToGo(kv.GetValue()); ok {
+				m[kv.GetKey()] = converted
+			}
+		}
+		return m, true
+	default:
+		return nil, false
+	}
 }
 
 type otlpLogsRequest struct {

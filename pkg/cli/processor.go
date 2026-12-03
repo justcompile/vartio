@@ -16,12 +16,16 @@ import (
 type PIIType string
 
 const (
-	PIIEmail   PIIType = "email"
-	PIIIPv4    PIIType = "ipv4"
-	PIIJWT     PIIType = "jwt"
-	PIIHetu    PIIType = "hetu"
-	PIIYTunnus PIIType = "ytunnus"
+	PIIEmail      PIIType = "email"
+	PIIIPv4       PIIType = "ipv4"
+	PIIJWT        PIIType = "jwt"
+	PIIHetu       PIIType = "hetu"
+	PIIYTunnus    PIIType = "ytunnus"
+	PIIIBAN       PIIType = "iban"
+	PIICreditCard PIIType = "credit_card"
 )
+
+const oversizedPayloadBytes = 8192
 
 type EventResult struct {
 	Keep        bool
@@ -43,6 +47,7 @@ const (
 	TrigEmailAt
 	TrigJWT
 	TrigDot
+	TrigIBANFI
 	TrigHetuSepStart
 )
 
@@ -58,7 +63,8 @@ var (
 		[]byte("@"),        // 6: TrigEmailAt
 		[]byte("eyJ"),      // 7: TrigJWT
 		[]byte("."),        // 8: TrigDot (IPv4 / email / JWT)
-		// 9+: Finnish HETU century markers (-, +, A..F, Y..U) and Y-tunnus (-)
+		[]byte("FI"),       // 9: TrigIBANFI (Finnish IBAN)
+		// 10+: Finnish HETU century markers (-, +, A..F, Y..U) and Y-tunnus (-)
 		[]byte("-"), []byte("+"),
 		[]byte("A"), []byte("B"), []byte("C"), []byte("D"), []byte("E"), []byte("F"),
 		[]byte("Y"), []byte("X"), []byte("W"), []byte("V"), []byte("U"),
@@ -71,6 +77,8 @@ var (
 	ipv4Regex    = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
 	hetuRegex    = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
 	ytunnusRegex = regexp.MustCompile(`\b\d{7}-\d\b`)
+	ibanFIRegex  = regexp.MustCompile(`\bFI\d{2}(?:\s?\d{4}){3}\s?\d{2}\b`)
+	cardRegex    = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
 
 	// Template normalization regexes
 	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
@@ -89,6 +97,9 @@ var (
 		"ssn":        PIIHetu,
 		"ytunnus":    PIIYTunnus,
 		"businessid": PIIYTunnus,
+		"iban":       PIIIBAN,
+		"cardnumber": PIICreditCard,
+		"creditcard": PIICreditCard,
 		"token":      PIIJWT,
 	}
 	safeKeys = map[string]bool{
@@ -140,6 +151,62 @@ func isValidFinnishYTunnus(candidate []byte) bool {
 	return actual == expected
 }
 
+// isValidFinnishIBAN validates an FI IBAN (18 chars after stripping spaces) using ISO 13616 mod-97.
+func isValidFinnishIBAN(candidate []byte) bool {
+	compact := make([]byte, 0, 18)
+	for _, b := range candidate {
+		if b != ' ' {
+			compact = append(compact, b)
+		}
+	}
+	if len(compact) != 18 || compact[0] != 'F' || compact[1] != 'I' {
+		return false
+	}
+	// Move first 4 chars ("FIxx") to end, converting letters A=10..Z=35 (F=15, I=18)
+	rearranged := append(compact[4:], compact[:4]...)
+	mod := 0
+	for _, b := range rearranged {
+		if b >= '0' && b <= '9' {
+			mod = (mod*10 + int(b-'0')) % 97
+		} else if b >= 'A' && b <= 'Z' {
+			val := int(b-'A') + 10
+			mod = (mod*100 + val) % 97
+		} else {
+			return false
+		}
+	}
+	return mod == 1
+}
+
+// isValidLuhn checks whether digits in candidate (ignoring spaces/dashes) pass the Luhn algorithm.
+func isValidLuhn(candidate []byte) bool {
+	digits := make([]int, 0, len(candidate))
+	for _, b := range candidate {
+		if b >= '0' && b <= '9' {
+			digits = append(digits, int(b-'0'))
+		} else if b != ' ' && b != '-' {
+			return false
+		}
+	}
+	if len(digits) < 13 || len(digits) > 19 {
+		return false
+	}
+	sum := 0
+	alt := false
+	for i := len(digits) - 1; i >= 0; i-- {
+		d := digits[i]
+		if alt {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		alt = !alt
+	}
+	return sum%10 == 0
+}
+
 // hashPII produces a deterministic short SHA-256 hash so engineers can still correlate logs safely.
 func hashPII(val string) string {
 	sum := sha256.Sum256([]byte(val))
@@ -186,6 +253,10 @@ func InspectLogEvent(fields map[string]any) EventResult {
 	}
 
 	cleaned := inspectMap(fields, &res)
+	if res.Keep && res.Bytes > oversizedPayloadBytes {
+		res.Keep = false
+		res.NoiseReason = "oversized_payload"
+	}
 	if res.Keep {
 		res.Cleaned = cleaned
 	}
@@ -240,6 +311,10 @@ func inspectString(s string, res *EventResult) string {
 	raw := []byte(s)
 	hits := acMatcher.Match(raw)
 	if len(hits) == 0 {
+		if containsEnoughDigits(raw, 13) {
+			raw = redactCards(raw, res)
+			return string(raw)
+		}
 		// Fast exit: 90%+ of clean log messages stop here in nanoseconds
 		return s
 	}
@@ -247,6 +322,7 @@ func inspectString(s string, res *EventResult) string {
 	checkedEmail := false
 	checkedJWT := false
 	checkedIPv4 := false
+	checkedIBAN := false
 	checkedHetu := false
 
 	// Stage 3: Targeted actions only for matched triggers
@@ -285,6 +361,16 @@ func inspectString(s string, res *EventResult) string {
 				return []byte(hashPII(string(m)))
 			})
 
+		case id == TrigIBANFI && !checkedIBAN:
+			checkedIBAN = true
+			raw = ibanFIRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+				if isValidFinnishIBAN(m) {
+					res.PIICounts[PIIIBAN]++
+					return []byte("[REDACTED_IBAN]")
+				}
+				return m
+			})
+
 		case id >= TrigHetuSepStart && !checkedHetu:
 			checkedHetu = true
 			raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
@@ -304,7 +390,35 @@ func inspectString(s string, res *EventResult) string {
 		}
 	}
 
+	// Check for Luhn-valid credit card numbers when digits are present
+	if containsEnoughDigits(raw, 13) {
+		raw = redactCards(raw, res)
+	}
+
 	return string(raw)
+}
+
+func redactCards(raw []byte, res *EventResult) []byte {
+	return cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+		if isValidLuhn(m) {
+			res.PIICounts[PIICreditCard]++
+			return []byte("[REDACTED_CARD]")
+		}
+		return m
+	})
+}
+
+func containsEnoughDigits(b []byte, minDigits int) bool {
+	count := 0
+	for _, c := range b {
+		if c >= '0' && c <= '9' {
+			count++
+			if count >= minDigits {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func extractService(fields map[string]any) string {

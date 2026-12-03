@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Vet, Unit, Integration & CLI E2E
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit & Integration Tests (race)
+        run: go test -v -race ./pkg/cli
+
+      - name: CLI Binary E2E Tests (race)
+        run: go test -v -race ./cmd
+
+      - name: Benchmarks
+        run: go test -bench=. -benchmem -run=^$ ./pkg/cli
+
+      - name: Build Binary
+        run: go build -o /dev/null .
+
+  k8s-e2e:
+    name: Kubernetes Live Stream E2E (kind)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build vartio
+        run: go build -o vartio .
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+
+      - name: Deploy sample logging pod
+        run: |
+          kubectl create namespace staging
+          kubectl -n staging run sample-app --image=busybox:1.36 --restart=Never \
+            --labels="app.kubernetes.io/name=checkout-api" \
+            -- /bin/sh -c 'while true; do echo "GET /healthz 200 OK"; echo "User mikko@example.fi paid via FI2112345600000785"; sleep 1; done'
+          kubectl -n staging wait --for=condition=Ready pod/sample-app --timeout=90s
+
+      - name: Run vartio k8s against live cluster
+        run: |
+          ./vartio k8s --namespace staging --duration 8s --export-config k8s-policy.yaml | tee k8s-report.txt
+          grep -q "checkout-api" k8s-report.txt
+          grep -q "Valid Finnish IBANs" k8s-report.txt
+          grep -q "action: drop" k8s-policy.yaml
+          grep -q "type: iban" k8s-policy.yaml

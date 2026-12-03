@@ -2,11 +2,18 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
+
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestTapHandlerOTLPAndNDJSON(t *testing.T) {
@@ -73,5 +80,90 @@ func TestTapHandlerOTLPAndNDJSON(t *testing.T) {
 	}
 	if len(report.Findings) != 3 {
 		t.Fatalf("expected 3 PII findings (email, hetu, client_ip), got %d (%+v)", len(report.Findings), report.Findings)
+	}
+}
+
+func TestTapHandlerOTLPProtobufAndGzip(t *testing.T) {
+	var mu sync.Mutex
+	agg := NewAuditAggregator(AuditOptions{
+		RatePerGB:      2.50,
+		SampleDuration: 5 * time.Minute,
+	})
+	handler := newTapHandler(&mu, agg)
+
+	pbReq := &collectorlogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{
+					Attributes: []*commonpb.KeyValue{
+						{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "payments-pb"}}},
+					},
+				},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{
+							{
+								TimeUnixNano: uint64(time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC).UnixNano()),
+								SeverityText: "INFO",
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "Company 0112038-9 paid"}},
+								Attributes: []*commonpb.KeyValue{
+									{Key: "email", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "billing@example.fi"}}},
+								},
+							},
+							{
+								SeverityText: "DEBUG",
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "GET /readyz 200 OK"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	rawProto, err := proto.Marshal(pbReq)
+	if err != nil {
+		t.Fatalf("marshal proto: %v", err)
+	}
+
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(rawProto); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/logs", &gzBuf)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Content-Encoding", "gzip")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-protobuf" {
+		t.Fatalf("expected application/x-protobuf response, got %q", ct)
+	}
+	var resp collectorlogspb.ExportLogsServiceResponse
+	if err := proto.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal protobuf response: %v", err)
+	}
+
+	mu.Lock()
+	report := agg.Report()
+	mu.Unlock()
+
+	if report.TotalEvents != 2 {
+		t.Fatalf("expected 2 events, got %d", report.TotalEvents)
+	}
+	if report.BloatEvents != 1 {
+		t.Fatalf("expected 1 bloat event, got %d", report.BloatEvents)
+	}
+	if len(report.Findings) != 2 {
+		t.Fatalf("expected 2 findings (ytunnus, email), got %d (%+v)", len(report.Findings), report.Findings)
 	}
 }

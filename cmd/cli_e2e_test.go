@@ -1,0 +1,64 @@
+package cmd
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAnalyzeBinaryE2E(t *testing.T) {
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "vartio")
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, "..")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build vartio binary: %v\n%s", err, string(out))
+	}
+
+	logsPath := filepath.Join(dir, "sample.ndjson")
+	ndjson := strings.Join([]string{
+		`{"service":"edge","message":"GET /healthz HTTP/1.1 200 OK"}`,
+		`{"service":"billing","message":"User mikko@example.fi paid with FI2112345600000785"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(logsPath, []byte(ndjson), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	policyPath := filepath.Join(dir, "policy.yaml")
+	runCmd := exec.Command(binPath, "analyze",
+		"--file", logsPath,
+		"--duration", "5m",
+		"--rate", "3.00",
+		"--export-config", policyPath,
+	)
+	out, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("vartio analyze failed: %v\n%s", err, string(out))
+	}
+
+	stdout := string(out)
+	for _, want := range []string{
+		"vartio Telemetry & GDPR Audit Report",
+		"5m0s sample -> extrapolated to 30 days",
+		"at €3.00/GB",
+		"TOP NOISY PATTERNS",
+		"EU / GDPR COMPLIANCE RISKS DETECTED",
+		"Valid Finnish IBANs: 1 occurrences (service: billing)",
+		"Exported gateway policy config to",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("expected stdout to contain %q, got:\n%s", want, stdout)
+		}
+	}
+
+	policyRaw, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatalf("read exported policy: %v", err)
+	}
+	policyStr := string(policyRaw)
+	if !strings.Contains(policyStr, "action: drop") || !strings.Contains(policyStr, "type: iban") {
+		t.Fatalf("unexpected exported policy YAML:\n%s", policyStr)
+	}
+}
