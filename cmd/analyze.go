@@ -8,15 +8,22 @@ import (
 
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze",
-	Short: "Starts the server",
+	Short: "Analyze exported JSON or NDJSON log files locally",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// We get the configuration value from Viper, not from the flag directly.
+		opts := cli.AuditOptions{
+			RatePerGB:        viper.GetFloat64("rate"),
+			SampleDuration:   viper.GetDuration("duration"),
+			ExportConfigPath: viper.GetString("export-config"),
+		}
 		logsFile := viper.GetString("file")
-		return cli.Analyze(logsFile)
+		return cli.AnalyzeWithOptions(logsFile, opts)
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(analyzeCmd)
 	analyzeCmd.Flags().String("file", "", "Path to exported JSON/NDJSON logs")
+	analyzeCmd.Flags().Float64("rate", 2.50, "Ingestion cost per GB in EUR")
+	analyzeCmd.Flags().Duration("duration", 0, "Sample duration for 30-day extrapolation (e.g. 5m, 1h)")
+	analyzeCmd.Flags().String("export-config", "", "Write a YAML gateway policy file from audit findings")
 }

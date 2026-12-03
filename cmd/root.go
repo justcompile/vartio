@@ -15,7 +15,7 @@ var (
 
 	rootCmd = &cobra.Command{
 		Use:   "vartio",
-		Short: "A demo application for Cobra and Viper",
+		Short: "Local-only telemetry log auditor for cost savings and EU/Nordic PII detection",
 		// PersistentPreRunE is called after flags are parsed but before the
 		// command's RunE function is called.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -32,14 +32,14 @@ func Execute() {
 }
 
 func init() {
-	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default locations: ., $HOME/.myapp/)")
+	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default locations: ., $HOME/.vartio/)")
 }
 
 func initializeConfig(cmd *cobra.Command) error {
 	// 1. Set up Viper to use environment variables.
 	viper.SetEnvPrefix("VARTIO")
 	// Allow for nested keys in environment variables (e.g. `VARTIO_DATABASE_HOST`)
-	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "*", "-", "*"))
+	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_", "-", "_"))
 	viper.AutomaticEnv()
 
 	// 2. Handle the configuration file.
@@ -78,8 +78,5 @@ func initializeConfig(cmd *cobra.Command) error {
 		return err
 	}
 
-	// This is an optional but useful step to debug your config.
-	fmt.Println("Configuration initialized. Using config file:", viper.ConfigFileUsed())
 	return nil
-
 }
