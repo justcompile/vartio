@@ -433,7 +433,7 @@ func extractService(fields map[string]any) string {
 func extractTemplate(fields map[string]any) string {
 	for _, key := range []string{"message", "msg", "log"} {
 		if msg, ok := fields[key].(string); ok && msg != "" {
-			return normalizeTemplate(msg)
+			return normalizeTemplateTokens(msg)
 		}
 	}
 	keys := make([]string, 0, len(fields))
@@ -444,16 +444,21 @@ func extractTemplate(fields map[string]any) string {
 	return "fields:" + strings.Join(keys, ",")
 }
 
-func normalizeTemplate(msg string) string {
+func normalizeTemplateTokens(msg string) string {
 	t := isoTSRegex.ReplaceAllString(msg, "<TS>")
 	t = uuidRegex.ReplaceAllString(t, "<UUID>")
 	t = emailRegex.ReplaceAllString(t, "<EMAIL>")
 	t = jwtRegex.ReplaceAllString(t, "<JWT>")
 	t = ipv4Regex.ReplaceAllString(t, "<IP>")
+	t = ibanFIRegex.ReplaceAllString(t, "<IBAN>")
 	t = hetuRegex.ReplaceAllString(t, "<HETU>")
 	t = ytunnusRegex.ReplaceAllString(t, "<YTUNNUS>")
 	t = numRegex.ReplaceAllString(t, "<NUM>")
-	t = spacesRegex.ReplaceAllString(strings.TrimSpace(t), " ")
+	return spacesRegex.ReplaceAllString(strings.TrimSpace(t), " ")
+}
+
+func normalizeTemplate(msg string) string {
+	t := normalizeTemplateTokens(msg)
 	if len(t) > 72 {
 		return t[:69] + "..."
 	}

@@ -20,18 +20,39 @@ import (
 
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	"google.golang.org/grpc"
+	_ "google.golang.org/grpc/encoding/gzip" // Enable transparent gzip decompression on OTLP/gRPC
 	"google.golang.org/protobuf/proto"
 )
 
 type TapOptions struct {
 	Port             int
+	GRPCPort         int
 	Duration         time.Duration
 	RatePerGB        float64
 	ExportConfigPath string
+	Format           string
+	FailOnPII        bool
 }
 
-// Tap starts a local-only passive OTLP/HTTP JSON listener on 127.0.0.1:<Port>
-// for the configured duration (or until Ctrl+C), then renders an AuditReport.
+type otlpGRPCLogsServer struct {
+	collectorlogspb.UnimplementedLogsServiceServer
+	mu  *sync.Mutex
+	agg *AuditAggregator
+}
+
+func (s *otlpGRPCLogsServer) Export(_ context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	events := extractOTLPLogEvents(req)
+	s.mu.Lock()
+	for _, ev := range events {
+		s.agg.Add(ev)
+	}
+	s.mu.Unlock()
+	return &collectorlogspb.ExportLogsServiceResponse{}, nil
+}
+
+// Tap starts local-only passive OTLP/HTTP (127.0.0.1:<Port>) and optional OTLP/gRPC (127.0.0.1:<GRPCPort>)
+// listeners for the configured duration (or until Ctrl+C), then renders an AuditReport.
 func Tap(ctx context.Context, opts TapOptions) error {
 	if opts.Port <= 0 {
 		opts.Port = 4318
@@ -56,31 +77,61 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	})
 
 	handler := newTapHandler(&mu, agg)
-	addr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
-	ln, err := net.Listen("tcp", addr)
+	httpAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
+	httpLn, err := net.Listen("tcp", httpAddr)
 	if err != nil {
-		return fmt.Errorf("listen on %s: %w", addr, err)
+		return fmt.Errorf("listen HTTP on %s: %w", httpAddr, err)
 	}
 
-	srv := &http.Server{
+	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
-		close(errCh)
 	}()
 
+	var grpcSrv *grpc.Server
+	var grpcAddr string
+	if opts.GRPCPort > 0 {
+		grpcAddr = fmt.Sprintf("127.0.0.1:%d", opts.GRPCPort)
+		grpcLn, err := net.Listen("tcp", grpcAddr)
+		if err != nil {
+			_ = httpLn.Close()
+			return fmt.Errorf("listen gRPC on %s: %w", grpcAddr, err)
+		}
+		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(10 << 20))
+		collectorlogspb.RegisterLogsServiceServer(grpcSrv, &otlpGRPCLogsServer{
+			mu:  &mu,
+			agg: agg,
+		})
+		go func() {
+			if err := grpcSrv.Serve(grpcLn); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
 	start := time.Now()
-	fmt.Fprintf(os.Stderr, "Listening for OTLP/HTTP logs (Protobuf & JSON) on http://%s/v1/logs for %s (Ctrl+C to stop early)...\n", addr, opts.Duration)
+	if grpcSrv != nil {
+		fmt.Fprintf(os.Stderr, "Listening for OTLP logs on http://%s/v1/logs and grpc://%s for %s (Ctrl+C to stop early)...\n",
+			httpAddr, grpcAddr, opts.Duration)
+	} else {
+		fmt.Fprintf(os.Stderr, "Listening for OTLP/HTTP logs (Protobuf & JSON) on http://%s/v1/logs for %s (Ctrl+C to stop early)...\n",
+			httpAddr, opts.Duration)
+	}
 
 	select {
 	case err := <-errCh:
 		if err != nil {
+			if grpcSrv != nil {
+				grpcSrv.Stop()
+			}
+			_ = httpSrv.Close()
 			return err
 		}
 	case <-ctx.Done():
@@ -88,7 +139,19 @@ func Tap(ctx context.Context, opts TapOptions) error {
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelShutdown()
-	_ = srv.Shutdown(shutdownCtx)
+	_ = httpSrv.Shutdown(shutdownCtx)
+	if grpcSrv != nil {
+		stopped := make(chan struct{})
+		go func() {
+			grpcSrv.GracefulStop()
+			close(stopped)
+		}()
+		select {
+		case <-stopped:
+		case <-shutdownCtx.Done():
+			grpcSrv.Stop()
+		}
+	}
 
 	elapsed := time.Since(start)
 	if elapsed < time.Second {
@@ -100,7 +163,13 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	report := agg.Report()
 	mu.Unlock()
 
-	return finishAuditReport(report, opts.ExportConfigPath)
+	return finishAuditReport(report, AuditOptions{
+		RatePerGB:        opts.RatePerGB,
+		SampleDuration:   elapsed.Round(time.Second),
+		ExportConfigPath: opts.ExportConfigPath,
+		Format:           opts.Format,
+		FailOnPII:        opts.FailOnPII,
+	})
 }
 
 func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
@@ -186,7 +255,10 @@ func parseOTLPProtobuf(body []byte) ([]map[string]any, error) {
 	if err := proto.Unmarshal(body, &req); err != nil {
 		return nil, fmt.Errorf("invalid OTLP protobuf payload: %w", err)
 	}
+	return extractOTLPLogEvents(&req), nil
+}
 
+func extractOTLPLogEvents(req *collectorlogspb.ExportLogsServiceRequest) []map[string]any {
 	var out []map[string]any
 	for _, rl := range req.GetResourceLogs() {
 		service := ""
@@ -230,7 +302,7 @@ func parseOTLPProtobuf(body []byte) ([]map[string]any, error) {
 			}
 		}
 	}
-	return out, nil
+	return out
 }
 
 func anyValueToGo(v *commonpb.AnyValue) (any, bool) {

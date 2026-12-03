@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/justcompile/vartio/pkg/cli"
 )
 
 func TestAnalyzeBinaryE2E(t *testing.T) {
@@ -60,5 +63,36 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 	policyStr := string(policyRaw)
 	if !strings.Contains(policyStr, "action: drop") || !strings.Contains(policyStr, "type: iban") {
 		t.Fatalf("unexpected exported policy YAML:\n%s", policyStr)
+	}
+
+	// Also verify streaming from stdin (`--file -`)
+	stdinCmd := exec.Command(binPath, "analyze", "--file", "-", "--duration", "5m")
+	stdinCmd.Stdin = strings.NewReader(ndjson)
+	stdinOut, err := stdinCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("vartio analyze --file - failed: %v\n%s", err, string(stdinOut))
+	}
+	if !strings.Contains(string(stdinOut), "Valid Finnish IBANs: 1 occurrences") {
+		t.Fatalf("expected IBAN finding from stdin stream, got:\n%s", string(stdinOut))
+	}
+
+	// Verify `vartio demo --format json` produces valid AuditReport JSON
+	demoCmd := exec.Command(binPath, "demo", "--format", "json")
+	demoOut, err := demoCmd.Output()
+	if err != nil {
+		t.Fatalf("vartio demo --format json failed: %v", err)
+	}
+	var demoReport cli.AuditReport
+	if err := json.Unmarshal(demoOut, &demoReport); err != nil {
+		t.Fatalf("unmarshal demo JSON output: %v\n%s", err, string(demoOut))
+	}
+	if demoReport.TotalEvents < 5000 || len(demoReport.Findings) < 4 {
+		t.Fatalf("unexpected demo report metrics: total=%d findings=%d", demoReport.TotalEvents, len(demoReport.Findings))
+	}
+
+	// Verify `--fail-on-pii` exits with non-zero code when PII is present
+	failCmd := exec.Command(binPath, "analyze", "--file", logsPath, "--fail-on-pii")
+	if err := failCmd.Run(); err == nil {
+		t.Fatal("expected non-zero exit code when running with --fail-on-pii on logs containing PII")
 	}
 }

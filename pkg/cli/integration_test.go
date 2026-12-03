@@ -19,6 +19,8 @@ import (
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	"go.yaml.in/yaml/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,7 +37,8 @@ func getFreePort(t *testing.T) int {
 }
 
 func TestTapLifecycleIntegration(t *testing.T) {
-	port := getFreePort(t)
+	httpPort := getFreePort(t)
+	grpcPort := getFreePort(t)
 	policyPath := filepath.Join(t.TempDir(), "tap-policy.yaml")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -44,16 +47,17 @@ func TestTapLifecycleIntegration(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- Tap(ctx, TapOptions{
-			Port:             port,
+			Port:             httpPort,
+			GRPCPort:         grpcPort,
 			Duration:         10 * time.Second,
 			RatePerGB:        2.50,
 			ExportConfigPath: policyPath,
 		})
 	}()
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/logs", port)
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/logs", httpPort)
 
-	// Wait briefly for the listener to come up
+	// 1. Send OTLP/HTTP Protobuf batch
 	pbReq := &collectorlogspb.ExportLogsServiceRequest{
 		ResourceLogs: []*logspb.ResourceLogs{
 			{
@@ -102,6 +106,42 @@ func TestTapLifecycleIntegration(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
 	}
 
+	// 2. Send OTLP/gRPC batch to 127.0.0.1:<grpcPort>
+	conn, err := grpc.NewClient(
+		fmt.Sprintf("127.0.0.1:%d", grpcPort),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("create gRPC client: %v", err)
+	}
+	defer conn.Close()
+
+	grpcClient := collectorlogspb.NewLogsServiceClient(conn)
+	grpcReq := &collectorlogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{
+					Attributes: []*commonpb.KeyValue{
+						{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "payments-grpc"}}},
+					},
+				},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{
+							{
+								SeverityText: "INFO",
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "Transfer to FI2112345600000785"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := grpcClient.Export(ctx, grpcReq); err != nil {
+		t.Fatalf("gRPC Export failed: %v", err)
+	}
+
 	// Cancel context to trigger graceful shutdown & report/policy generation
 	cancel()
 
@@ -122,8 +162,8 @@ func TestTapLifecycleIntegration(t *testing.T) {
 	if err := yaml.Unmarshal(rawPolicy, &policy); err != nil {
 		t.Fatalf("unmarshal policy: %v", err)
 	}
-	if len(policy.DropPatterns) != 1 || len(policy.PIIRules) != 1 {
-		t.Fatalf("unexpected exported tap policy: %+v", policy)
+	if len(policy.DropPatterns) != 1 || len(policy.PIIRules) != 2 {
+		t.Fatalf("unexpected exported tap policy (want 1 drop + 2 PII rules): %+v", policy)
 	}
 }
 

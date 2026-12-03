@@ -1,11 +1,17 @@
 package cli
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
+
+// ErrPIIDetected is returned when --fail-on-pii is enabled and at least one PII/secret finding is detected.
+var ErrPIIDetected = errors.New("unmasked PII or secrets detected in logs")
 
 type GatewayPolicy struct {
 	Version      string            `yaml:"version"`
@@ -77,13 +83,38 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 	return nil
 }
 
-func finishAuditReport(report AuditReport, exportPath string) error {
-	RenderAuditReport(report)
-	if exportPath != "" {
-		if err := ExportGatewayConfig(exportPath, report); err != nil {
+func finishAuditReport(report AuditReport, opts AuditOptions) error {
+	switch strings.ToLower(strings.TrimSpace(opts.Format)) {
+	case "", "table":
+		RenderAuditReport(report)
+	case "json":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return fmt.Errorf("encode JSON report: %w", err)
+		}
+	default:
+		return fmt.Errorf("unsupported output format %q (expected 'table' or 'json')", opts.Format)
+	}
+
+	if opts.ExportConfigPath != "" {
+		if err := ExportGatewayConfig(opts.ExportConfigPath, report); err != nil {
 			return err
 		}
-		fmt.Printf("\nExported gateway policy config to %s\n", exportPath)
+		if strings.ToLower(strings.TrimSpace(opts.Format)) != "json" {
+			fmt.Printf("\nExported gateway policy config to %s\n", opts.ExportConfigPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "Exported gateway policy config to %s\n", opts.ExportConfigPath)
+		}
 	}
+
+	if opts.FailOnPII && len(report.Findings) > 0 {
+		totalOccurrences := 0
+		for _, f := range report.Findings {
+			totalOccurrences += f.Count
+		}
+		return fmt.Errorf("%w (%d finding group(s), %d total occurrences)", ErrPIIDetected, len(report.Findings), totalOccurrences)
+	}
+
 	return nil
 }

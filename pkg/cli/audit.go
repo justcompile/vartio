@@ -15,46 +15,42 @@ type AuditOptions struct {
 	RatePerGB        float64
 	SampleDuration   time.Duration
 	ExportConfigPath string
+	Format           string // "table" (default) or "json"
+	FailOnPII        bool   // Return non-zero error if PII/secrets findings are detected
 }
 
 type PatternStat struct {
-	Template        string
-	Count           int
-	Bytes           int64
-	IsNoise         bool
-	NoiseReason     string
-	PercentOfVolume float64
-	MonthlyGB       float64
+	Template        string  `json:"template"`
+	Count           int     `json:"count"`
+	Bytes           int64   `json:"bytes"`
+	IsNoise         bool    `json:"is_noise"`
+	NoiseReason     string  `json:"noise_reason,omitempty"`
+	PercentOfVolume float64 `json:"percent_of_volume"`
+	MonthlyGB       float64 `json:"monthly_gb"`
 }
 
 type PIIFinding struct {
-	Type    PIIType
-	Service string
-	Count   int
+	Type    PIIType `json:"type"`
+	Service string  `json:"service"`
+	Count   int     `json:"count"`
 }
 
 type AuditReport struct {
-	TotalEvents         int
-	TotalBytes          int64
-	BloatEvents         int
-	BloatBytes          int64
-	BloatPercent        float64
-	SampleDuration      time.Duration
-	Extrapolated        bool
-	RatePerGB           float64
-	MonthlyGB           float64
-	BloatMonthlyGB      float64
-	MonthlySpendEUR     float64
-	PotentialSavingsEUR float64
-	AnnualSavingsEUR    float64
-	TopNoisyPatterns    []PatternStat
-	Findings            []PIIFinding
-}
-
-type patternKey struct {
-	template string
-	isNoise  bool
-	reason   string
+	TotalEvents         int           `json:"total_events"`
+	TotalBytes          int64         `json:"total_bytes"`
+	BloatEvents         int           `json:"bloat_events"`
+	BloatBytes          int64         `json:"bloat_bytes"`
+	BloatPercent        float64       `json:"bloat_percent"`
+	SampleDuration      time.Duration `json:"sample_duration_ns"`
+	Extrapolated        bool          `json:"extrapolated"`
+	RatePerGB           float64       `json:"rate_per_gb_eur"`
+	MonthlyGB           float64       `json:"monthly_gb"`
+	BloatMonthlyGB      float64       `json:"bloat_monthly_gb"`
+	MonthlySpendEUR     float64       `json:"monthly_spend_eur"`
+	PotentialSavingsEUR float64       `json:"potential_savings_eur"`
+	AnnualSavingsEUR    float64       `json:"annual_savings_eur"`
+	TopNoisyPatterns    []PatternStat `json:"top_noisy_patterns"`
+	Findings            []PIIFinding  `json:"findings"`
 }
 
 type findingKey struct {
@@ -67,7 +63,7 @@ type AuditAggregator struct {
 	opts      AuditOptions
 	rate      float64
 	report    AuditReport
-	patterns  map[patternKey]*PatternStat
+	drain     *drainTree
 	findings  map[findingKey]int
 	minTS     time.Time
 	maxTS     time.Time
@@ -84,7 +80,7 @@ func NewAuditAggregator(opts AuditOptions) *AuditAggregator {
 		opts:     opts,
 		rate:     rate,
 		report:   AuditReport{RatePerGB: rate},
-		patterns: make(map[patternKey]*PatternStat),
+		drain:    newDrainTree(),
 		findings: make(map[findingKey]int),
 	}
 }
@@ -101,22 +97,7 @@ func (a *AuditAggregator) Add(ev map[string]any) {
 		a.report.BloatBytes += evBytes
 	}
 
-	pk := patternKey{
-		template: res.Template,
-		isNoise:  !res.Keep,
-		reason:   res.NoiseReason,
-	}
-	ps, ok := a.patterns[pk]
-	if !ok {
-		ps = &PatternStat{
-			Template:    res.Template,
-			IsNoise:     !res.Keep,
-			NoiseReason: res.NoiseReason,
-		}
-		a.patterns[pk] = ps
-	}
-	ps.Count++
-	ps.Bytes += evBytes
+	a.drain.add(res.Template, evBytes, !res.Keep, res.NoiseReason)
 
 	for piiType, cnt := range res.PIICounts {
 		if cnt > 0 {
@@ -166,9 +147,15 @@ func (a *AuditAggregator) Report() AuditReport {
 	report.AnnualSavingsEUR = report.PotentialSavingsEUR * 12
 
 	noisyList := make([]PatternStat, 0)
-	allList := make([]PatternStat, 0, len(a.patterns))
-	for _, ps := range a.patterns {
-		stat := *ps
+	allList := make([]PatternStat, 0, len(a.drain.clusters))
+	for _, cl := range a.drain.clusters {
+		stat := PatternStat{
+			Template:    cl.templateString(),
+			Count:       cl.count,
+			Bytes:       cl.bytes,
+			IsNoise:     cl.isNoise,
+			NoiseReason: cl.reason,
+		}
 		if report.TotalBytes > 0 {
 			stat.PercentOfVolume = (float64(stat.Bytes) / float64(report.TotalBytes)) * 100
 		}

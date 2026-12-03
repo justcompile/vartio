@@ -27,6 +27,8 @@ type K8sOptions struct {
 	Duration         time.Duration
 	RatePerGB        float64
 	ExportConfigPath string
+	Format           string
+	FailOnPII        bool
 }
 
 // K8s passively streams pod logs in read-only mode using the local kubeconfig
@@ -147,7 +149,13 @@ func K8s(ctx context.Context, opts K8sOptions) error {
 	report := agg.Report()
 	mu.Unlock()
 
-	return finishAuditReport(report, opts.ExportConfigPath)
+	return finishAuditReport(report, AuditOptions{
+		RatePerGB:        opts.RatePerGB,
+		SampleDuration:   elapsed.Round(time.Second),
+		ExportConfigPath: opts.ExportConfigPath,
+		Format:           opts.Format,
+		FailOnPII:        opts.FailOnPII,
+	})
 }
 
 func inferPodServiceName(pod corev1.Pod) string {

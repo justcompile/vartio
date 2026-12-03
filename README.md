@@ -19,42 +19,58 @@
 
 ## Installation
 
+### Quick Install (macOS & Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/justcompile/vartio/main/install.sh | sh
+```
+
+### Build from Source
+
 ```bash
 go build -o vartio .
 ```
 
-Or run directly with `go run`:
+### Instant Demo (No Log Files Needed)
+
+Try `vartio` immediately on a realistic multi-service Finnish fintech/SaaS dataset:
 
 ```bash
-go run . analyze --file logs.json --duration 5m
+vartio demo
 ```
 
 ---
 
 ## Usage
 
-### 1. Analyze an exported JSON or NDJSON log file
+### 1. Analyze an exported JSON or NDJSON log file (or stream from stdin)
 
 ```bash
 vartio analyze --file logs.json --duration 5m --rate 2.50
+# Stream compressed exports or stdin in constant memory:
+vartio analyze --file prod-logs.jsonl.gz --duration 1h
+zcat prod-logs.jsonl.gz | vartio analyze --file - --duration 1h
 ```
 
 Flags:
-- `--file` — Path to exported JSON array or NDJSON/JSONL log file
+- `--file` — Path to exported JSON array or NDJSON/JSONL file (plain or `.gz` gzipped), or `-` for `stdin`
 - `--duration` — Sample window represented by the file for 30-day extrapolation (e.g. `5m`, `1h`); if omitted, `vartio` infers the span from event timestamps when available
 - `--rate` — Ingestion cost per GB in EUR (default `2.50`)
+- `--format` — Output format: `table` (default) or `json`
+- `--fail-on-pii` — Exit with a non-zero status code if unmasked PII or secrets are detected (ideal for CI/CD gates)
 - `--export-config` — Optional path to write a YAML gateway policy file (e.g. `vartio-policy.yaml`)
 
-### 2. Passively tap local OTLP/HTTP logs
+### 2. Passively tap local OTLP/HTTP & OTLP/gRPC logs
 
-Listen locally on `127.0.0.1:4318` (`/v1/logs` for OTLP/HTTP Protobuf or JSON with optional gzip, or `/` for JSON/NDJSON) for a sampling window (or press `Ctrl+C` early to render the report immediately):
+Listen locally on `127.0.0.1:4318` (OTLP/HTTP Protobuf, JSON, or NDJSON with optional gzip) and `127.0.0.1:4317` (OTLP/gRPC with optional gzip) for a sampling window (or press `Ctrl+C` early to render the report immediately):
 
 ```bash
-vartio tap --otlp-port 4318 --duration 5m --rate 2.50
+vartio tap --otlp-port 4318 --grpc-port 4317 --duration 5m --rate 2.50
 ```
 
 Flags:
-- `--otlp-port` — Local port to listen on (default `4318`)
+- `--otlp-port` — Local port to listen on for OTLP/HTTP (default `4318`)
+- `--grpc-port` — Local port to listen on for OTLP/gRPC (default `4317`; set `0` to disable)
 - `--duration` — Sampling duration (default `5m`)
 - `--rate` — Ingestion cost per GB in EUR (default `2.50`)
 - `--export-config` — Optional path to write a YAML gateway policy file

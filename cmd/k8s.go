@@ -19,6 +19,8 @@ var k8sCmd = &cobra.Command{
 			Duration:         viper.GetDuration("duration"),
 			RatePerGB:        viper.GetFloat64("rate"),
 			ExportConfigPath: viper.GetString("export-config"),
+			Format:           viper.GetString("format"),
+			FailOnPII:        viper.GetBool("fail-on-pii"),
 		}
 		return cli.K8s(cmd.Context(), opts)
 	},
@@ -32,4 +34,6 @@ func init() {
 	k8sCmd.Flags().Duration("duration", 5*time.Minute, "Duration to stream logs before rendering report")
 	k8sCmd.Flags().Float64("rate", 2.50, "Ingestion cost per GB in EUR")
 	k8sCmd.Flags().String("export-config", "", "Write a YAML gateway policy file from audit findings")
+	k8sCmd.Flags().String("format", "table", "Output format: 'table' or 'json'")
+	k8sCmd.Flags().Bool("fail-on-pii", false, "Exit with non-zero status if unmasked PII or secrets are detected")
 }
