@@ -1,4 +1,4 @@
-package cli
+package engine
 
 import (
 	"strconv"
@@ -12,15 +12,16 @@ const (
 	drainSimThresh   = 0.5
 )
 
-type drainCluster struct {
-	tokens    []string
-	count     int
-	bytes     int64
-	isNoise   bool
-	reason    string
+// DrainCluster represents an aggregated structural log template cluster.
+type DrainCluster struct {
+	tokens  []string
+	Count   int
+	Bytes   int64
+	IsNoise bool
+	Reason  string
 }
 
-func (c *drainCluster) templateString() string {
+func (c *DrainCluster) TemplateString() string {
 	t := strings.Join(c.tokens, " ")
 	if len(t) > 72 {
 		return t[:69] + "..."
@@ -30,7 +31,7 @@ func (c *drainCluster) templateString() string {
 
 type drainNode struct {
 	children map[string]*drainNode
-	clusters []*drainCluster
+	clusters []*DrainCluster
 }
 
 func newDrainNode() *drainNode {
@@ -39,21 +40,23 @@ func newDrainNode() *drainNode {
 	}
 }
 
-// drainTree implements a fixed-depth log template clustering prefix tree (Drain algorithm).
-// Distinct noise classes (keep vs health_check vs debug_log, etc.) are isolated at the root
-// so noise events never merge with retained events.
-type drainTree struct {
-	roots    map[string]*drainNode // key: noiseBucket + "|" + strconv(tokenLen)
-	clusters []*drainCluster
+// DrainTree implements a fixed-depth log template clustering prefix tree (Drain algorithm).
+type DrainTree struct {
+	roots    map[string]*drainNode
+	clusters []*DrainCluster
 }
 
-func newDrainTree() *drainTree {
-	return &drainTree{
+func NewDrainTree() *DrainTree {
+	return &DrainTree{
 		roots: make(map[string]*drainNode),
 	}
 }
 
-func (dt *drainTree) add(normalizedMsg string, evBytes int64, isNoise bool, noiseReason string) {
+func (dt *DrainTree) Clusters() []*DrainCluster {
+	return dt.clusters
+}
+
+func (dt *DrainTree) Add(normalizedMsg string, evBytes int64, isNoise bool, noiseReason string) {
 	tokens := strings.Fields(normalizedMsg)
 	if len(tokens) == 0 {
 		tokens = []string{"<EMPTY>"}
@@ -70,7 +73,6 @@ func (dt *drainTree) add(normalizedMsg string, evBytes int64, isNoise bool, nois
 		dt.roots[rootKey] = curr
 	}
 
-	// Step 1: Traverse fixed-depth token prefix tree
 	depth := min(len(tokens), drainMaxDepth)
 	for i := 0; i < depth; i++ {
 		tok := tokens[i]
@@ -94,8 +96,7 @@ func (dt *drainTree) add(normalizedMsg string, evBytes int64, isNoise bool, nois
 		curr = next
 	}
 
-	// Step 2: Find best-matching cluster in leaf node
-	var bestCluster *drainCluster
+	var bestCluster *DrainCluster
 	bestSim := -1.0
 	for _, cl := range curr.clusters {
 		sim := tokenSimilarity(cl.tokens, tokens)
@@ -105,33 +106,30 @@ func (dt *drainTree) add(normalizedMsg string, evBytes int64, isNoise bool, nois
 		}
 	}
 
-	// Exact single-token messages require 1.0 similarity; multi-token messages use drainSimThresh.
 	thresh := drainSimThresh
 	if len(tokens) == 1 {
 		thresh = 1.0
 	}
 
 	if bestCluster != nil && bestSim >= thresh {
-		// Merge differing token positions into <*>
 		for i := range bestCluster.tokens {
 			if bestCluster.tokens[i] != tokens[i] {
 				bestCluster.tokens[i] = drainWildcard
 			}
 		}
-		bestCluster.count++
-		bestCluster.bytes += evBytes
+		bestCluster.Count++
+		bestCluster.Bytes += evBytes
 		return
 	}
 
-	// Create new cluster
 	copied := make([]string, len(tokens))
 	copy(copied, tokens)
-	cl := &drainCluster{
+	cl := &DrainCluster{
 		tokens:  copied,
-		count:   1,
-		bytes:   evBytes,
-		isNoise: isNoise,
-		reason:  noiseReason,
+		Count:   1,
+		Bytes:   evBytes,
+		IsNoise: isNoise,
+		Reason:  noiseReason,
 	}
 	curr.clusters = append(curr.clusters, cl)
 	dt.clusters = append(dt.clusters, cl)

@@ -7,28 +7,24 @@ import (
 	"os"
 	"strings"
 
-	"go.yaml.in/yaml/v3"
+	"github.com/justcompile/vartio/pkg/engine"
 )
 
 // ErrPIIDetected is returned when --fail-on-pii is enabled and at least one PII/secret finding is detected.
 var ErrPIIDetected = errors.New("unmasked PII or secrets detected in logs")
 
-type GatewayPolicy struct {
-	Version      string            `yaml:"version"`
-	DropPatterns []DropPatternRule `yaml:"drop_patterns,omitempty"`
-	PIIRules     []PIIRedactRule   `yaml:"pii_rules,omitempty"`
+type GatewayPolicy = engine.Policy
+type DropPatternRule = engine.DropPatternRule
+type PIIRedactRule = engine.PIIRedactRule
+
+// LoadGatewayPolicy parses a YAML gateway policy file from disk.
+func LoadGatewayPolicy(path string) (GatewayPolicy, error) {
+	return engine.LoadPolicy(path)
 }
 
-type DropPatternRule struct {
-	Template string `yaml:"template"`
-	Class    string `yaml:"class"`
-	Action   string `yaml:"action"`
-}
-
-type PIIRedactRule struct {
-	Type     PIIType  `yaml:"type"`
-	Action   string   `yaml:"action"`
-	Services []string `yaml:"services,omitempty"`
+// DefaultGatewayPolicy returns a baseline policy dropping standard noise classes and scrubbing all supported PII.
+func DefaultGatewayPolicy() GatewayPolicy {
+	return engine.DefaultPolicy()
 }
 
 // ExportGatewayConfig writes a YAML policy file based on the audit findings.
@@ -63,7 +59,7 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 
 	for _, t := range typeOrder {
 		action := "hash"
-		if isHighSeverityPII(t) {
+		if engine.IsHighSeverityPII(t) {
 			action = "redact"
 		}
 		policy.PIIRules = append(policy.PIIRules, PIIRedactRule{
@@ -73,14 +69,7 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 		})
 	}
 
-	data, err := yaml.Marshal(&policy)
-	if err != nil {
-		return fmt.Errorf("marshal policy YAML: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("write policy file %q: %w", path, err)
-	}
-	return nil
+	return engine.SavePolicy(path, policy)
 }
 
 func finishAuditReport(report AuditReport, opts AuditOptions) error {

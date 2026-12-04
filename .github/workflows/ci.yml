@@ -27,13 +27,13 @@ jobs:
         run: go vet ./...
 
       - name: Unit & Integration Tests (race)
-        run: go test -v -race ./pkg/cli
+        run: go test -v -race ./pkg/...
 
       - name: CLI Binary E2E Tests (race)
         run: go test -v -race ./cmd
 
       - name: Benchmarks
-        run: go test -bench=. -benchmem -run=^$ ./pkg/cli
+        run: go test -bench=. -benchmem -run=^$ ./pkg/engine
 
       - name: Build Binary
         run: go build -o vartio .
@@ -79,6 +79,33 @@ jobs:
           wait "$TAP_PID"
           jq -e '.total_events == 62050' tap-report.json
           jq -e '.bloat_events == 36000' tap-report.json
+
+          # 4. Run `vartio proxy` enforcing the exported policy on all 62,050 events & verify Prometheus /metrics
+          ./vartio proxy \
+            --policy high-vol-policy.yaml \
+            --listen-http 127.0.0.1:24318 \
+            --listen-grpc 0 \
+            --metrics-addr 127.0.0.1:29090 \
+            --dry-run &
+          PROXY_PID=$!
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:29090/healthz > /dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+
+          for batch in tap_batch_*; do
+            curl -fsS -X POST "http://127.0.0.1:24318/v1/logs" \
+              -H "Content-Type: application/x-ndjson" \
+              --data-binary "@${batch}" > /dev/null
+          done
+
+          curl -fsS http://127.0.0.1:29090/metrics | tee proxy-metrics.txt
+          grep -q "vartio_proxy_events_received_total 62050" proxy-metrics.txt
+          grep -q "vartio_proxy_events_dropped_total 36000" proxy-metrics.txt
+          grep -q "vartio_proxy_events_forwarded_total 26050" proxy-metrics.txt
+          kill -TERM "$PROXY_PID"
+          wait "$PROXY_PID" || true
 
   k8s-e2e:
     name: Kubernetes High-Volume Live Stream E2E (kind)

@@ -6,14 +6,14 @@
 
 - **Log bloat & cost savings:** Identifies repetitive health checks (`/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
 - **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
-- **Exportable policy:** Generates a ready-to-use YAML policy (`--export-config`) from detected drop patterns and PII rules.
+- **Exportable policy & inline edge gateway:** Generates a ready-to-use YAML policy (`--export-config`) from detected drop patterns and PII rules, and enforces it in flight with `vartio proxy` (OTLP/HTTP, OTLP/gRPC, JSON/NDJSON, and Prometheus `/metrics`).
 
 ---
 
 ## Privacy & Security Model
 
-- **100% local processing:** All parsing, Aho-Corasick scanning, checksum validation, and aggregation happen in memory on your machine.
-- **Zero telemetry / zero egress:** `analyze` and `tap` make no outbound network calls (`tap` binds only to `127.0.0.1`). `k8s` uses your existing local kubeconfig in read-only mode to list pods and stream pod logs.
+- **100% local audit processing:** All parsing, Aho-Corasick scanning, checksum validation, and aggregation happen in memory on your machine.
+- **Zero telemetry / zero unintended egress:** `analyze`, `demo`, and `tap` make no outbound network calls (`tap` binds only to `127.0.0.1`), and `k8s` uses your existing local kubeconfig in read-only mode. Only `vartio proxy` forwards scrubbed logs to the explicit `--upstream` endpoint you configure.
 
 ---
 
@@ -120,6 +120,34 @@ Flags:
 - `--kubeconfig` — Optional path to kubeconfig (defaults to `KUBECONFIG` / `~/.kube/config`)
 - `--duration` — Sampling duration (default `5m`)
 - `--provider`, `--cloud`, `--rate`, `--egress-rate`, `--format`, `--fail-on-pii`, `--export-config` — Same as `analyze`
+
+### 4. Run the inline edge gateway (`vartio proxy`)
+
+Enforce a `vartio-policy.yaml` file (generated via `--export-config`, or omit `--policy` to use default rules) inline in front of your OpenTelemetry Collector or observability vendor, dropping bloat and hashing/redacting EU/Nordic PII while preserving OTLP `TraceId`, `SpanId`, and `Resource` metadata:
+
+```bash
+# 1. Generate a policy from your sample logs
+vartio analyze --file logs.json --export-config vartio-policy.yaml
+
+# 2. Run the inline OTLP/HTTP (:4318) + OTLP/gRPC (:4317) edge proxy
+vartio proxy \
+  --policy vartio-policy.yaml \
+  --upstream https://otlp.eu01.nr-data.net/v1/logs \
+  --header "Api-Key=YOUR_KEY" \
+  --listen-http 0.0.0.0:4318 \
+  --listen-grpc 0.0.0.0:4317 \
+  --metrics-addr 0.0.0.0:9090
+```
+
+Flags:
+- `-p, --policy` — Path to YAML gateway policy file (uses default noise + PII rules if omitted)
+- `-u, --upstream` — Upstream HTTP log intake URL (required unless `--dry-run` is set)
+- `-H, --header` — Repeatable `Key=Value` upstream HTTP header (e.g. `DD-API-KEY=...`, `Authorization=Bearer ...`)
+- `--listen-http` — OTLP/HTTP & JSON/NDJSON listen address (default `127.0.0.1:4318`)
+- `--listen-grpc` — OTLP/gRPC listen address (default `127.0.0.1:4317`; `0` to disable)
+- `--metrics-addr` — Prometheus `/metrics` & `/healthz` address (default `127.0.0.1:9090`; `0` to disable)
+- `--gzip-upstream` — Gzip-compress upstream payloads >= 512 bytes (default `true`)
+- `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
 
 ---
 

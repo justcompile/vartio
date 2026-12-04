@@ -1,4 +1,4 @@
-package cli
+package engine
 
 import (
 	"bytes"
@@ -29,7 +29,35 @@ const (
 	PIICreditCard      PIIType = "credit_card"
 )
 
-const oversizedPayloadBytes = 8192
+// OversizedPayloadBytes is the byte threshold above which a single log event is flagged as bloat.
+const OversizedPayloadBytes = 8192
+
+// AllPIITypes returns the ordered list of all supported PII and secret types.
+func AllPIITypes() []PIIType {
+	return []PIIType{
+		PIIEmail,
+		PIIIPv4,
+		PIIIPv6,
+		PIIJWT,
+		PIIHetu,
+		PIIYTunnus,
+		PIISEPersonnummer,
+		PIINOFodselsnummer,
+		PIIIBAN,
+		PIICreditCard,
+	}
+}
+
+// IsHighSeverityPII reports whether a PII type represents a direct national/financial ID or auth secret
+// that should default to redaction rather than hashing.
+func IsHighSeverityPII(t PIIType) bool {
+	switch t {
+	case PIIHetu, PIIYTunnus, PIISEPersonnummer, PIINOFodselsnummer, PIIJWT, PIIIBAN, PIICreditCard:
+		return true
+	default:
+		return false
+	}
+}
 
 type EventResult struct {
 	Keep        bool
@@ -116,23 +144,23 @@ var (
 
 	// O(1) Key classification maps
 	sensitiveKeys = map[string]PIIType{
-		"email":          PIIEmail,
-		"useremail":      PIIEmail,
-		"ip":             PIIIPv4,
-		"clientip":       PIIIPv4,
-		"remoteip":       PIIIPv4,
-		"ipv6":           PIIIPv6,
-		"clientipv6":     PIIIPv6,
-		"hetu":           PIIHetu,
-		"ssn":            PIIHetu,
-		"personnummer":   PIISEPersonnummer,
-		"fodselsnummer":  PIINOFodselsnummer,
-		"ytunnus":        PIIYTunnus,
-		"businessid":     PIIYTunnus,
-		"iban":           PIIIBAN,
-		"cardnumber":     PIICreditCard,
-		"creditcard":     PIICreditCard,
-		"token":          PIIJWT,
+		"email":         PIIEmail,
+		"useremail":     PIIEmail,
+		"ip":            PIIIPv4,
+		"clientip":      PIIIPv4,
+		"remoteip":      PIIIPv4,
+		"ipv6":          PIIIPv6,
+		"clientipv6":    PIIIPv6,
+		"hetu":          PIIHetu,
+		"ssn":           PIIHetu,
+		"personnummer":  PIISEPersonnummer,
+		"fodselsnummer": PIINOFodselsnummer,
+		"ytunnus":       PIIYTunnus,
+		"businessid":    PIIYTunnus,
+		"iban":          PIIIBAN,
+		"cardnumber":    PIICreditCard,
+		"creditcard":    PIICreditCard,
+		"token":         PIIJWT,
 	}
 	safeKeys = map[string]bool{
 		"statuscode": true, "latencyms": true, "service": true, "timestamp": true,
@@ -224,7 +252,7 @@ func isValidSwedishPersonnummer(candidate []byte) bool {
 
 	month := twoDigits(ten[2], ten[3])
 	day := twoDigits(ten[4], ten[5])
-	validDay := (day >= 1 && day <= 31) || (day >= 61 && day <= 91) // 61..91 = Samordningsnummer
+	validDay := (day >= 1 && day <= 31) || (day >= 61 && day <= 91)
 	if month < 1 || month > 12 || !validDay {
 		return false
 	}
@@ -260,7 +288,7 @@ func isValidNorwegianFodselsnummer(candidate []byte) bool {
 
 	day := d[0]*10 + d[1]
 	month := d[2]*10 + d[3]
-	validDay := (day >= 1 && day <= 31) || (day >= 41 && day <= 71) // 41..71 = D-nummer
+	validDay := (day >= 1 && day <= 31) || (day >= 41 && day <= 71)
 	if month < 1 || month > 12 || !validDay {
 		return false
 	}
@@ -318,7 +346,6 @@ func isValidIBAN(candidate []byte) bool {
 	}
 
 	mod := 0
-	// Process compact[4:n] followed by compact[0:4] without heap allocation
 	for step := 0; step < 2; step++ {
 		var part []byte
 		if step == 0 {
@@ -339,10 +366,6 @@ func isValidIBAN(candidate []byte) bool {
 		}
 	}
 	return mod == 1
-}
-
-func isValidFinnishIBAN(candidate []byte) bool {
-	return len(candidate) >= 2 && candidate[0] == 'F' && candidate[1] == 'I' && isValidIBAN(candidate)
 }
 
 func isValidIPv6Token(candidate []byte) bool {
@@ -394,10 +417,186 @@ func twoDigits(a, b byte) int {
 	return int(a-'0')*10 + int(b-'0')
 }
 
-// hashPII produces a deterministic short SHA-256 hash so engineers can still correlate logs safely.
+// HashPII produces a deterministic short SHA-256 hash so engineers can still correlate logs safely.
+func HashPII(val string) string {
+	return hashPII(val)
+}
+
+// NormalizeTemplate returns the normalized structural log template (up to 72 chars) for matching against policy rules.
+func NormalizeTemplate(msg string) string {
+	return normalizeTemplate(msg)
+}
+
+// IsSafeKey reports whether key is a known safe metadata field (e.g. service, timestamp, status_code).
+func IsSafeKey(k string) bool {
+	return safeKeys[normalizeKey(k)]
+}
+
+// ClassifySensitiveKey checks if key is a known sensitive field (e.g. email, client_ip, hetu) and returns its PIIType.
+func ClassifySensitiveKey(k, val string) (PIIType, bool) {
+	piiType, ok := sensitiveKeys[normalizeKey(k)]
+	if !ok {
+		return "", false
+	}
+	if piiType == PIIIPv4 && strings.ContainsRune(val, ':') && isValidIPv6Token([]byte(val)) {
+		piiType = PIIIPv6
+	}
+	return piiType, true
+}
+
+// ScrubText scans s for noise triggers and PII, applying actionFor(PIIType) ("redact", "hash", or "" to skip).
+// If actionFor is nil, default actions ("hash" for email/IP, "redact" for IDs/cards/IBANs/JWTs) are used.
+func ScrubText(s string, actionFor func(PIIType) string) (scrubbed string, noiseReason string, piiCounts map[PIIType]int) {
+	var res EventResult
+	res.Keep = true
+	if actionFor == nil {
+		out := inspectString(s, &res, true)
+		return out, res.NoiseReason, res.PIICounts
+	}
+	out := inspectStringWithAction(s, &res, actionFor)
+	return out, res.NoiseReason, res.PIICounts
+}
+
+func applyPIIReplacement(val []byte, piiType PIIType, redactedLabel string, actionFor func(PIIType) string, res *EventResult) []byte {
+	action := actionFor(piiType)
+	switch action {
+	case "", "allow", "none":
+		return val
+	case "hash":
+		res.addPII(piiType)
+		return []byte(hashPII(string(val)))
+	default: // "redact"
+		res.addPII(piiType)
+		return []byte(redactedLabel)
+	}
+}
+
+func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType) string) string {
+	digits := countDigitsString(s)
+	raw := []byte(s)
+	hits := acMatcher.Match(raw)
+
+	if len(hits) == 0 {
+		if digits >= 11 {
+			raw = scanPureDigitPIIWithAction(raw, digits, res, actionFor)
+			return string(raw)
+		}
+		return s
+	}
+
+	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep bool
+	for _, id := range hits {
+		switch {
+		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
+			res.Keep = false
+			if res.NoiseReason == "" {
+				res.NoiseReason = "health_check"
+			}
+		case id == TrigDebugBracket || id == TrigTraceBracket:
+			res.Keep = false
+			if res.NoiseReason == "" {
+				res.NoiseReason = "debug_log"
+			}
+		case id == TrigEmailAt && !checkedEmail:
+			checkedEmail = true
+			if actionFor(PIIEmail) != "" && actionFor(PIIEmail) != "allow" {
+				raw = emailRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					return applyPIIReplacement(m, PIIEmail, "[REDACTED_EMAIL]", actionFor, res)
+				})
+			}
+		case id == TrigJWT && !checkedJWT:
+			checkedJWT = true
+			if actionFor(PIIJWT) != "" && actionFor(PIIJWT) != "allow" {
+				raw = jwtRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					return applyPIIReplacement(m, PIIJWT, "[REDACTED_JWT]", actionFor, res)
+				})
+			}
+		case id == TrigDot && !checkedIPv4 && digits >= 4:
+			checkedIPv4 = true
+			if actionFor(PIIIPv4) != "" && actionFor(PIIIPv4) != "allow" {
+				raw = ipv4Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					return applyPIIReplacement(m, PIIIPv4, "[REDACTED_IPV4]", actionFor, res)
+				})
+			}
+		case id == TrigColon && !checkedIPv6:
+			checkedIPv6 = true
+			if actionFor(PIIIPv6) != "" && actionFor(PIIIPv6) != "allow" &&
+				(bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7) {
+				raw = ipv6Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidIPv6Token(m) {
+						return applyPIIReplacement(m, PIIIPv6, "[REDACTED_IPV6]", actionFor, res)
+					}
+					return m
+				})
+			}
+		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN && digits >= 11:
+			checkedIBAN = true
+			if actionFor(PIIIBAN) != "" && actionFor(PIIIBAN) != "allow" {
+				raw = ibanRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidIBAN(m) {
+						return applyPIIReplacement(m, PIIIBAN, "[REDACTED_IBAN]", actionFor, res)
+					}
+					return m
+				})
+			}
+		case id >= TrigHetuSepStart && !checkedNordicSep && digits >= 8:
+			checkedNordicSep = true
+			if actionFor(PIIHetu) != "" && actionFor(PIIHetu) != "allow" {
+				raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidFinnishHetu(m) {
+						return applyPIIReplacement(m, PIIHetu, "[REDACTED_HETU]", actionFor, res)
+					}
+					return m
+				})
+			}
+			if actionFor(PIIYTunnus) != "" && actionFor(PIIYTunnus) != "allow" {
+				raw = ytunnusRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidFinnishYTunnus(m) {
+						return applyPIIReplacement(m, PIIYTunnus, "[REDACTED_YTUNNUS]", actionFor, res)
+					}
+					return m
+				})
+			}
+			if digits >= 10 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
+				raw = sePersonnummerRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidSwedishPersonnummer(m) {
+						return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
+					}
+					return m
+				})
+			}
+		}
+	}
+
+	if digits >= 11 {
+		raw = scanPureDigitPIIWithAction(raw, digits, res, actionFor)
+	}
+	return string(raw)
+}
+
+func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, actionFor func(PIIType) string) []byte {
+	if digits >= 11 && actionFor(PIINOFodselsnummer) != "" && actionFor(PIINOFodselsnummer) != "allow" {
+		raw = noFodselsRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+			if isValidNorwegianFodselsnummer(m) {
+				return applyPIIReplacement(m, PIINOFodselsnummer, "[REDACTED_NO_FNR]", actionFor, res)
+			}
+			return m
+		})
+	}
+	if digits >= 13 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
+		raw = cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+			if isValidLuhn(m) {
+				return applyPIIReplacement(m, PIICreditCard, "[REDACTED_CARD]", actionFor, res)
+			}
+			return m
+		})
+	}
+	return raw
+}
+
 func hashPII(val string) string {
 	sum := sha256.Sum256([]byte(val))
-	var out [19]byte // "[HASH:" (6) + 12 hex chars + "]" (1)
+	var out [19]byte
 	copy(out[:6], "[HASH:")
 	hex.Encode(out[6:18], sum[:6])
 	out[18] = ']'
@@ -451,8 +650,8 @@ func InspectLogEvent(fields map[string]any) EventResult {
 	return inspectLogEvent(fields, true)
 }
 
-// auditLogEvent is the allocation-lean fast path used by AuditAggregator when scrubbed map copies aren't needed.
-func auditLogEvent(fields map[string]any) EventResult {
+// AuditLogEvent is the allocation-lean fast path used when scrubbed map copies aren't needed.
+func AuditLogEvent(fields map[string]any) EventResult {
 	return inspectLogEvent(fields, false)
 }
 
@@ -464,7 +663,7 @@ func inspectLogEvent(fields map[string]any, buildCleaned bool) EventResult {
 	}
 
 	cleaned := inspectMap(fields, &res, true, buildCleaned)
-	if res.Keep && res.Bytes > oversizedPayloadBytes {
+	if res.Keep && res.Bytes > OversizedPayloadBytes {
 		res.Keep = false
 		res.NoiseReason = "oversized_payload"
 	}
@@ -496,7 +695,6 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			}
 		}
 
-		// Stage 1A: Known safe metadata keys -> skip completely
 		if safeKeys[normK] {
 			if buildCleaned {
 				out[k] = v
@@ -504,7 +702,6 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			continue
 		}
 
-		// Stage 1B: Known sensitive keys -> classify & hash immediately
 		if piiType, ok := sensitiveKeys[normK]; ok {
 			strVal := fmtSprintFast(v)
 			if piiType == PIIIPv4 && strings.ContainsRune(strVal, ':') && isValidIPv6Token([]byte(strVal)) {
@@ -552,7 +749,6 @@ func inspectValue(v any, res *EventResult, buildCleaned bool) any {
 func inspectString(s string, res *EventResult, buildCleaned bool) string {
 	digits := countDigitsString(s)
 
-	// Fast path when Aho-Corasick triggers cannot hit? Run single-pass Aho-Corasick scan.
 	raw := []byte(s)
 	hits := acMatcher.Match(raw)
 	if len(hits) == 0 {
@@ -565,14 +761,8 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 		return s
 	}
 
-	checkedEmail := false
-	checkedJWT := false
-	checkedIPv4 := false
-	checkedIPv6 := false
-	checkedIBAN := false
-	checkedNordicSep := false
+	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep bool
 
-	// Stage 3: Targeted actions only for matched triggers
 	for _, id := range hits {
 		switch {
 		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
@@ -610,7 +800,6 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 
 		case id == TrigColon && !checkedIPv6:
 			checkedIPv6 = true
-			// Valid IPv6 requires either "::" compression or 7 colons (skips timestamps in nanoseconds)
 			if bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7 {
 				raw = ipv6Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
 					if isValidIPv6Token(m) {
@@ -708,16 +897,15 @@ func fmtSprintFast(v any) string {
 	return fmt.Sprint(v)
 }
 
-// estimateMapJSONBytes computes the serialized JSON byte length without reflection or heap allocation.
 func estimateMapJSONBytes(m map[string]any) int {
-	n := 2 // '{' and '}'
+	n := 2
 	first := true
 	for k, v := range m {
 		if !first {
-			n++ // ','
+			n++
 		}
 		first = false
-		n += len(k) + 3 // `"key":`
+		n += len(k) + 3
 		n += estimateValueJSONBytes(v)
 	}
 	return n

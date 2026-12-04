@@ -3,7 +3,11 @@ package cli
 import (
 	"sort"
 	"time"
+
+	"github.com/justcompile/vartio/pkg/engine"
 )
+
+type PIIType = engine.PIIType
 
 const (
 	defaultRatePerGB = 2.50
@@ -74,7 +78,7 @@ type AuditAggregator struct {
 	rate       float64
 	egressRate float64
 	report     AuditReport
-	drain      *drainTree
+	drain      *engine.DrainTree
 	findings   map[findingKey]int
 	minTS      time.Time
 	maxTS      time.Time
@@ -97,14 +101,14 @@ func NewAuditAggregator(opts AuditOptions) *AuditAggregator {
 			RatePerGB:       rate,
 			EgressRatePerGB: egressRate,
 		},
-		drain:    newDrainTree(),
+		drain:    engine.NewDrainTree(),
 		findings: make(map[findingKey]int),
 	}
 }
 
 // Add inspects a single structured log event and updates the aggregated metrics.
 func (a *AuditAggregator) Add(ev map[string]any) {
-	res := auditLogEvent(ev)
+	res := engine.AuditLogEvent(ev)
 	evBytes := int64(res.Bytes)
 	a.report.TotalEvents++
 	a.report.TotalBytes += evBytes
@@ -114,7 +118,7 @@ func (a *AuditAggregator) Add(ev map[string]any) {
 		a.report.BloatBytes += evBytes
 	}
 
-	a.drain.add(res.Template, evBytes, !res.Keep, res.NoiseReason)
+	a.drain.Add(res.Template, evBytes, !res.Keep, res.NoiseReason)
 
 	for piiType, cnt := range res.PIICounts {
 		if cnt > 0 {
@@ -168,14 +172,15 @@ func (a *AuditAggregator) Report() AuditReport {
 	report.AnnualSavingsEUR = report.PotentialSavingsEUR * 12
 
 	noisyList := make([]PatternStat, 0)
-	allList := make([]PatternStat, 0, len(a.drain.clusters))
-	for _, cl := range a.drain.clusters {
+	clusters := a.drain.Clusters()
+	allList := make([]PatternStat, 0, len(clusters))
+	for _, cl := range clusters {
 		stat := PatternStat{
-			Template:    cl.templateString(),
-			Count:       cl.count,
-			Bytes:       cl.bytes,
-			IsNoise:     cl.isNoise,
-			NoiseReason: cl.reason,
+			Template:    cl.TemplateString(),
+			Count:       cl.Count,
+			Bytes:       cl.Bytes,
+			IsNoise:     cl.IsNoise,
+			NoiseReason: cl.Reason,
 		}
 		if report.TotalBytes > 0 {
 			stat.PercentOfVolume = (float64(stat.Bytes) / float64(report.TotalBytes)) * 100

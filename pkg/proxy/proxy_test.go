@@ -1,0 +1,309 @@
+package proxy
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/justcompile/vartio/pkg/engine"
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+)
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen free port: %v", err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestExportedPolicyRoundtripInEngine(t *testing.T) {
+	policyFile := filepath.Join(t.TempDir(), "policy.yaml")
+	err := engine.SavePolicy(policyFile, engine.Policy{
+		Version: "1",
+		DropPatterns: []engine.DropPatternRule{
+			{Template: "Cache miss for <*> in region <*>", Class: "debug_log", Action: "drop"},
+		},
+		PIIRules: []engine.PIIRedactRule{
+			{Type: engine.PIIHetu, Action: "redact", Services: []string{"kyc"}},
+			{Type: engine.PIIEmail, Action: "hash", Services: []string{"kyc"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SavePolicy: %v", err)
+	}
+
+	loaded, err := engine.LoadPolicy(policyFile)
+	if err != nil {
+		t.Fatalf("LoadPolicy: %v", err)
+	}
+
+	rules := engine.NewRuleEngine(loaded)
+	if !rules.ShouldDrop("debug_log", "Cache miss for key=user_999 in region eu-central") {
+		t.Fatal("expected Drain wildcard drop rule to match unseen dynamic cache-miss message")
+	}
+	if rules.ShouldDrop("", "Verified HETU 131052-308T") {
+		t.Fatal("expected non-noise KYC message not to be dropped")
+	}
+	if got := rules.ActionForPII("kyc", engine.PIIHetu); got != "redact" {
+		t.Fatalf("ActionForPII(kyc, hetu) = %q, want 'redact'", got)
+	}
+	if got := rules.ActionForPII("kyc", engine.PIIEmail); got != "hash" {
+		t.Fatalf("ActionForPII(kyc, email) = %q, want 'hash'", got)
+	}
+}
+
+type capturedUpstreamReq struct {
+	contentType string
+	apiKey      string
+	body        []byte
+}
+
+func TestProxyEndToEndOTLPAndNDJSON(t *testing.T) {
+	var mu sync.Mutex
+	var upstreamReqs []capturedUpstreamReq
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			gz, err := gzip.NewReader(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			defer gz.Close()
+			reader = gz
+		}
+		raw, err := io.ReadAll(reader)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		upstreamReqs = append(upstreamReqs, capturedUpstreamReq{
+			contentType: r.Header.Get("Content-Type"),
+			apiKey:      r.Header.Get("DD-API-KEY"),
+			body:        raw,
+		})
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	httpPort := freePort(t)
+	grpcPort := freePort(t)
+	metricsPort := freePort(t)
+
+	srv, err := NewServer(Options{
+		ListenHTTP:   fmt.Sprintf("127.0.0.1:%d", httpPort),
+		ListenGRPC:   fmt.Sprintf("127.0.0.1:%d", grpcPort),
+		MetricsAddr:  fmt.Sprintf("127.0.0.1:%d", metricsPort),
+		UpstreamURL:  upstream.URL + "/v1/logs",
+		Headers:      map[string]string{"DD-API-KEY": "secret-eu-key"},
+		GzipUpstream: true,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Run(ctx)
+	}()
+
+	proxyHTTPURL := fmt.Sprintf("http://127.0.0.1:%d/v1/logs", httpPort)
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", metricsPort)
+
+	// Wait for proxy listeners to come online
+	for i := 0; i < 30; i++ {
+		resp, err := http.Get(healthURL)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 1. Send OTLP/HTTP Protobuf batch (1 noisy /healthz + 1 PII-bearing record with TraceId)
+	traceID := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	pbBatch := &collectorlogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{
+					Attributes: []*commonpb.KeyValue{
+						{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "kyc-api"}}},
+					},
+				},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{
+							{
+								SeverityText: "INFO",
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "GET /healthz 200 OK"}},
+							},
+							{
+								SeverityText: "INFO",
+								TraceId:      traceID,
+								Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "Verified FI HETU 131052-308T and SE 19811218-9876"}},
+								Attributes: []*commonpb.KeyValue{
+									{Key: "client_ip", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "84.249.10.20"}}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	pbRaw, err := proto.Marshal(pbBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqHTTP, _ := http.NewRequest(http.MethodPost, proxyHTTPURL, bytes.NewReader(pbRaw))
+	reqHTTP.Header.Set("Content-Type", "application/x-protobuf")
+	respHTTP, err := http.DefaultClient.Do(reqHTTP)
+	if err != nil {
+		t.Fatalf("POST OTLP/HTTP failed: %v", err)
+	}
+	respHTTP.Body.Close()
+	if respHTTP.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from OTLP/HTTP, got %d", respHTTP.StatusCode)
+	}
+
+	// 2. Send OTLP/gRPC batch (1 DEBUG noise + 1 FI IBAN record)
+	conn, err := grpc.NewClient(
+		fmt.Sprintf("127.0.0.1:%d", grpcPort),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		t.Fatalf("gRPC client: %v", err)
+	}
+	defer conn.Close()
+	grpcClient := collectorlogspb.NewLogsServiceClient(conn)
+
+	_, err = grpcClient.Export(ctx, &collectorlogspb.ExportLogsServiceRequest{
+		ResourceLogs: []*logspb.ResourceLogs{
+			{
+				Resource: &resourcepb.Resource{
+					Attributes: []*commonpb.KeyValue{
+						{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "payments"}}},
+					},
+				},
+				ScopeLogs: []*logspb.ScopeLogs{
+					{
+						LogRecords: []*logspb.LogRecord{
+							{
+								SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG,
+								Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "debug state dump"}},
+							},
+							{
+								SeverityNumber: logspb.SeverityNumber_SEVERITY_NUMBER_INFO,
+								Body:           &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "Payout sent to FI2112345600000785"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("gRPC Export failed: %v", err)
+	}
+
+	// 3. Send NDJSON batch (1 /readyz noise + 1 email record)
+	ndjson := "{\"service\":\"edge\",\"message\":\"GET /readyz 200 OK\"}\n{\"service\":\"billing\",\"message\":\"Invoice sent to user@nordic.fi\"}\n"
+	respND, err := http.Post(proxyHTTPURL, "application/x-ndjson", strings.NewReader(ndjson))
+	if err != nil {
+		t.Fatalf("POST NDJSON failed: %v", err)
+	}
+	respND.Body.Close()
+	if respND.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from NDJSON, got %d", respND.StatusCode)
+	}
+
+	// 4. Scrape Prometheus /metrics endpoint
+	metricsResp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", metricsPort))
+	if err != nil {
+		t.Fatalf("GET /metrics failed: %v", err)
+	}
+	metricsBytes, _ := io.ReadAll(metricsResp.Body)
+	metricsResp.Body.Close()
+	metricsText := string(metricsBytes)
+
+	for _, wantMetric := range []string{
+		"vartio_proxy_events_received_total 6",
+		"vartio_proxy_events_forwarded_total 3",
+		"vartio_proxy_events_dropped_total 3",
+		`vartio_proxy_pii_scrubbed_total{type="hetu"} 1`,
+		`vartio_proxy_pii_scrubbed_total{type="se_personnummer"} 1`,
+		`vartio_proxy_pii_scrubbed_total{type="iban"} 1`,
+		`vartio_proxy_pii_scrubbed_total{type="email"} 1`,
+	} {
+		if !strings.Contains(metricsText, wantMetric) {
+			t.Fatalf("expected metric %q in:\n%s", wantMetric, metricsText)
+		}
+	}
+
+	// 5. Inspect forwarded upstream payloads to verify 100% OTLP fidelity + zero raw PII leakage
+	mu.Lock()
+	defer mu.Unlock()
+	if len(upstreamReqs) != 3 {
+		t.Fatalf("expected 3 upstream forwarded batches, got %d", len(upstreamReqs))
+	}
+	if upstreamReqs[0].apiKey != "secret-eu-key" {
+		t.Fatalf("expected DD-API-KEY header to be forwarded, got %q", upstreamReqs[0].apiKey)
+	}
+
+	var fwdProto collectorlogspb.ExportLogsServiceRequest
+	if err := proto.Unmarshal(upstreamReqs[0].body, &fwdProto); err != nil {
+		t.Fatalf("unmarshal forwarded OTLP protobuf: %v", err)
+	}
+	recs := fwdProto.GetResourceLogs()[0].GetScopeLogs()[0].GetLogRecords()
+	if len(recs) != 1 {
+		t.Fatalf("expected 1 kept OTLP LogRecord, got %d", len(recs))
+	}
+	if !bytes.Equal(recs[0].GetTraceId(), traceID) {
+		t.Fatalf("expected OTLP TraceId to be preserved intact, got %x", recs[0].GetTraceId())
+	}
+	fwdBody := recs[0].GetBody().GetStringValue()
+	if strings.Contains(fwdBody, "131052-308T") || strings.Contains(fwdBody, "19811218-9876") {
+		t.Fatalf("raw PII leaked in forwarded OTLP body: %q", fwdBody)
+	}
+	if !strings.Contains(fwdBody, "[REDACTED_HETU]") || !strings.Contains(fwdBody, "[REDACTED_SE_PNR]") {
+		t.Fatalf("expected redaction markers in forwarded OTLP body, got %q", fwdBody)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("proxy shutdown error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy did not shut down within 5s")
+	}
+}

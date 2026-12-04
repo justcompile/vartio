@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/justcompile/vartio/pkg/engine"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -16,8 +17,8 @@ func TestExportGatewayConfig(t *testing.T) {
 			{Template: "normal request", IsNoise: false},
 		},
 		Findings: []PIIFinding{
-			{Type: PIIHetu, Service: "onboarding", Count: 2},
-			{Type: PIIEmail, Service: "billing", Count: 5},
+			{Type: engine.PIIHetu, Service: "onboarding", Count: 2},
+			{Type: engine.PIIEmail, Service: "billing", Count: 5},
 		},
 	}
 

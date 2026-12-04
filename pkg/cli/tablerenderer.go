@@ -6,6 +6,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"charm.land/lipgloss/v2/table"
+	"github.com/justcompile/vartio/pkg/engine"
 )
 
 func RenderAuditReport(report AuditReport) {
@@ -111,7 +112,7 @@ func RenderAuditReport(report AuditReport) {
 	} else {
 		for _, f := range report.Findings {
 			line := fmt.Sprintf("  %s: %d occurrences (service: %s)", piiLabel(f.Type), f.Count, f.Service)
-			if isHighSeverityPII(f.Type) {
+			if engine.IsHighSeverityPII(f.Type) {
 				lipgloss.Println(critStyle.Render("  [HIGH] " + strings.TrimSpace(line)))
 			} else {
 				lipgloss.Println(warnStyle.Render("  [WARN] " + strings.TrimSpace(line)))
@@ -123,36 +124,27 @@ func RenderAuditReport(report AuditReport) {
 	lipgloss.Println(mutedStyle.Render("Tip: All analysis ran 100% locally in memory. Pass --provider, --cloud, --egress-rate, or --rate to refine cost projections."))
 }
 
-func isHighSeverityPII(t PIIType) bool {
-	switch t {
-	case PIIHetu, PIIYTunnus, PIISEPersonnummer, PIINOFodselsnummer, PIIJWT, PIIIBAN, PIICreditCard:
-		return true
-	default:
-		return false
-	}
-}
-
 func piiLabel(t PIIType) string {
 	switch t {
-	case PIIHetu:
+	case engine.PIIHetu:
 		return "Valid Finnish HETU (Personal ID)"
-	case PIIYTunnus:
+	case engine.PIIYTunnus:
 		return "Valid Finnish Y-tunnus (Business ID)"
-	case PIISEPersonnummer:
+	case engine.PIISEPersonnummer:
 		return "Valid Swedish Personnummer (Personal ID)"
-	case PIINOFodselsnummer:
+	case engine.PIINOFodselsnummer:
 		return "Valid Norwegian Fødselsnummer (Personal ID)"
-	case PIIEmail:
+	case engine.PIIEmail:
 		return "Plain-text Email addresses"
-	case PIIIPv4:
+	case engine.PIIIPv4:
 		return "Unmasked IPv4 addresses"
-	case PIIIPv6:
+	case engine.PIIIPv6:
 		return "Unmasked IPv6 addresses"
-	case PIIJWT:
+	case engine.PIIJWT:
 		return "Unredacted JWT tokens"
-	case PIIIBAN:
+	case engine.PIIIBAN:
 		return "Valid Nordic/EU IBANs"
-	case PIICreditCard:
+	case engine.PIICreditCard:
 		return "Credit card numbers"
 	default:
 		return string(t)
