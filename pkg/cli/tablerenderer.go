@@ -111,7 +111,7 @@ func RenderAuditReport(report AuditReport) {
 	} else {
 		for _, f := range report.Findings {
 			line := fmt.Sprintf("  %s: %d occurrences (service: %s)", piiLabel(f.Type), f.Count, f.Service)
-			if f.Type == PIIHetu || f.Type == PIIYTunnus || f.Type == PIIJWT || f.Type == PIIIBAN || f.Type == PIICreditCard {
+			if isHighSeverityPII(f.Type) {
 				lipgloss.Println(critStyle.Render("  [HIGH] " + strings.TrimSpace(line)))
 			} else {
 				lipgloss.Println(warnStyle.Render("  [WARN] " + strings.TrimSpace(line)))
@@ -123,20 +123,35 @@ func RenderAuditReport(report AuditReport) {
 	lipgloss.Println(mutedStyle.Render("Tip: All analysis ran 100% locally in memory. Pass --provider, --cloud, --egress-rate, or --rate to refine cost projections."))
 }
 
+func isHighSeverityPII(t PIIType) bool {
+	switch t {
+	case PIIHetu, PIIYTunnus, PIISEPersonnummer, PIINOFodselsnummer, PIIJWT, PIIIBAN, PIICreditCard:
+		return true
+	default:
+		return false
+	}
+}
+
 func piiLabel(t PIIType) string {
 	switch t {
 	case PIIHetu:
 		return "Valid Finnish HETU (Personal ID)"
 	case PIIYTunnus:
 		return "Valid Finnish Y-tunnus (Business ID)"
+	case PIISEPersonnummer:
+		return "Valid Swedish Personnummer (Personal ID)"
+	case PIINOFodselsnummer:
+		return "Valid Norwegian Fødselsnummer (Personal ID)"
 	case PIIEmail:
 		return "Plain-text Email addresses"
 	case PIIIPv4:
 		return "Unmasked IPv4 addresses"
+	case PIIIPv6:
+		return "Unmasked IPv6 addresses"
 	case PIIJWT:
 		return "Unredacted JWT tokens"
 	case PIIIBAN:
-		return "Valid Finnish IBANs"
+		return "Valid Nordic/EU IBANs"
 	case PIICreditCard:
 		return "Credit card numbers"
 	default:

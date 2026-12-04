@@ -5,7 +5,7 @@
 `vartio` is a single-binary, read-only Go CLI that inspects your logs locally in memory—never sending telemetry or customer data over the network—to surface:
 
 - **Log bloat & cost savings:** Identifies repetitive health checks (`/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
-- **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 addresses, plain-text emails, JWT tokens, **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** with modulo-31 checksum verification, and **Finnish Business IDs (`Y-tunnus`)** with weighted modulo-11 verification.
+- **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
 - **Exportable policy:** Generates a ready-to-use YAML policy (`--export-config`) from detected drop patterns and PII rules.
 
 ---

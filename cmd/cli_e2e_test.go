@@ -48,7 +48,7 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 		"at €3.00/GB",
 		"TOP NOISY PATTERNS",
 		"EU / GDPR COMPLIANCE RISKS DETECTED",
-		"Valid Finnish IBANs: 1 occurrences (service: billing)",
+		"Valid Nordic/EU IBANs: 1 occurrences (service: billing)",
 		"Exported gateway policy config to",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -72,7 +72,7 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vartio analyze --file - failed: %v\n%s", err, string(stdinOut))
 	}
-	if !strings.Contains(string(stdinOut), "Valid Finnish IBANs: 1 occurrences") {
+	if !strings.Contains(string(stdinOut), "Valid Nordic/EU IBANs: 1 occurrences") {
 		t.Fatalf("expected IBAN finding from stdin stream, got:\n%s", string(stdinOut))
 	}
 

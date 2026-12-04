@@ -104,7 +104,7 @@ func NewAuditAggregator(opts AuditOptions) *AuditAggregator {
 
 // Add inspects a single structured log event and updates the aggregated metrics.
 func (a *AuditAggregator) Add(ev map[string]any) {
-	res := InspectLogEvent(ev)
+	res := auditLogEvent(ev)
 	evBytes := int64(res.Bytes)
 	a.report.TotalEvents++
 	a.report.TotalBytes += evBytes

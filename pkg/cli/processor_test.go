@@ -118,6 +118,71 @@ func TestProcessLogEvent(t *testing.T) {
 			t.Fatalf("expected oversized_payload noise, got keep=%v reason=%q", bigRes.Keep, bigRes.NoiseReason)
 		}
 	})
+
+	t.Run("detects IPv6, Swedish Personnummer, Norwegian Fodselsnummer, and Swedish/Norwegian IBANs without timestamp false positives", func(t *testing.T) {
+		ev := map[string]any{
+			"service":   "nordic-kyc",
+			"timestamp": "2026-12-04T19:55:00+02:00",
+			"client_ip": "2001:db8:85a3::8a2e:370:7334",
+			"message": "SE user 19811218-9876 (IBAN SE45 5000 0000 0583 9825 7466) and " +
+				"NO user 15078550020 (IBAN NO93 8601 1117 947) connected from 2a00:1450:400f:80d::200e at 2026-12-04T19:55:01+02:00",
+		}
+		res := InspectLogEvent(ev)
+		if !res.Keep {
+			t.Fatal("expected nordic-kyc event to be kept")
+		}
+		if res.PIICounts[PIIIPv6] != 2 {
+			t.Fatalf("expected 2 IPv6 detections (1 client_ip + 1 message), got %d", res.PIICounts[PIIIPv6])
+		}
+		if res.PIICounts[PIISEPersonnummer] != 1 {
+			t.Fatalf("expected 1 Swedish Personnummer detection, got %d", res.PIICounts[PIISEPersonnummer])
+		}
+		if res.PIICounts[PIINOFodselsnummer] != 1 {
+			t.Fatalf("expected 1 Norwegian Fødselsnummer detection, got %d", res.PIICounts[PIINOFodselsnummer])
+		}
+		if res.PIICounts[PIIIBAN] != 2 {
+			t.Fatalf("expected 2 Nordic IBAN detections (SE + NO), got %d", res.PIICounts[PIIIBAN])
+		}
+
+		cleanedMsg := res.Cleaned["message"].(string)
+		for _, secret := range []string{"19811218-9876", "15078550020", "SE45", "NO93", "2a00:1450"} {
+			if strings.Contains(cleanedMsg, secret) {
+				t.Fatalf("expected %q to be scrubbed from message, got %q", secret, cleanedMsg)
+			}
+		}
+		if !strings.Contains(cleanedMsg, "2026-12-04T19:55:01+02:00") {
+			t.Fatalf("expected ISO timestamp to remain intact (not misclassified as IPv6), got %q", cleanedMsg)
+		}
+	})
+}
+
+func TestNordicIDValidators(t *testing.T) {
+	if !isValidSwedishPersonnummer([]byte("811218-9876")) || !isValidSwedishPersonnummer([]byte("19811218-9876")) {
+		t.Fatal("expected valid Swedish Personnummer to pass")
+	}
+	if isValidSwedishPersonnummer([]byte("811218-9877")) || isValidSwedishPersonnummer([]byte("811318-9873")) {
+		t.Fatal("expected invalid Swedish Personnummer checksum/month to fail")
+	}
+
+	if !isValidNorwegianFodselsnummer([]byte("15078550020")) {
+		t.Fatal("expected valid Norwegian Fødselsnummer to pass")
+	}
+	if isValidNorwegianFodselsnummer([]byte("15078550021")) || isValidNorwegianFodselsnummer([]byte("99078550020")) {
+		t.Fatal("expected invalid Norwegian Fødselsnummer checksum/day to fail")
+	}
+}
+
+func BenchmarkAuditLogEventClean(b *testing.B) {
+	ev := map[string]any{
+		"service":     "checkout",
+		"status_code": 200,
+		"latency_ms":  12,
+		"message":     "Order processed successfully",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		auditLogEvent(ev)
+	}
 }
 
 func BenchmarkInspectLogEventClean(b *testing.B) {

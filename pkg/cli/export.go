@@ -63,7 +63,7 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 
 	for _, t := range typeOrder {
 		action := "hash"
-		if t == PIIHetu || t == PIIYTunnus || t == PIIJWT || t == PIIIBAN || t == PIICreditCard {
+		if isHighSeverityPII(t) {
 			action = "redact"
 		}
 		policy.PIIRules = append(policy.PIIRules, PIIRedactRule{
