@@ -11,14 +11,9 @@ var demoCmd = &cobra.Command{
 	Short: "Run an instant audit on a realistic synthetic Finnish fintech/SaaS telemetry sample",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		opts := cli.DemoOptions{
-			AuditOptions: cli.AuditOptions{
-				RatePerGB:        viper.GetFloat64("rate"),
-				SampleDuration:   viper.GetDuration("duration"),
-				ExportConfigPath: viper.GetString("export-config"),
-				Format:           viper.GetString("format"),
-				FailOnPII:        viper.GetBool("fail-on-pii"),
-			},
+			AuditOptions:    readCommonAuditOptions(cmd),
 			WriteSamplePath: viper.GetString("write-sample"),
+			Scale:           viper.GetInt("scale"),
 		}
 		return cli.Demo(opts)
 	},
@@ -26,10 +21,8 @@ var demoCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(demoCmd)
-	demoCmd.Flags().Float64("rate", 2.50, "Ingestion cost per GB in EUR")
 	demoCmd.Flags().Duration("duration", 0, "Override sample window duration (defaults to 5s burst)")
-	demoCmd.Flags().String("export-config", "", "Write a YAML gateway policy file from audit findings")
-	demoCmd.Flags().String("format", "table", "Output format: 'table' or 'json'")
-	demoCmd.Flags().Bool("fail-on-pii", false, "Exit with non-zero status if unmasked PII or secrets are detected")
 	demoCmd.Flags().String("write-sample", "", "Optionally save the generated synthetic NDJSON dataset to a file")
+	demoCmd.Flags().Int("scale", 1, "Dataset volume multiplier (1 = ~6.2k events, 10 = ~62k events)")
+	addCommonAuditFlags(demoCmd)
 }

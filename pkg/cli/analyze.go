@@ -21,6 +21,9 @@ func AnalyzeWithOptions(filePath string, opts AuditOptions) error {
 	if filePath == "" {
 		return errors.New("file path is required (use --file, or --file - for stdin)")
 	}
+	if _, _, _, err := ResolvePricing(opts); err != nil {
+		return err
+	}
 
 	agg := NewAuditAggregator(opts)
 

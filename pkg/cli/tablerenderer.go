@@ -37,19 +37,35 @@ func RenderAuditReport(report AuditReport) {
 	lipgloss.Println(mutedStyle.Render(strings.Repeat("─", 74)))
 
 	lipgloss.Println(sectionStyle.Render("VOLUME & COST ESTIMATE"))
+	if report.Provider != "" {
+		lipgloss.Printf("  Pricing Profile:       %s\n", report.Provider)
+	}
 	lipgloss.Printf("  Events Scanned:        %d (%s)\n", report.TotalEvents, formatBytes(report.TotalBytes))
 	if report.Extrapolated {
 		lipgloss.Printf("  Est. Monthly Volume:   %s / month\n", formatGB(report.MonthlyGB))
 		lipgloss.Printf("  Est. Ingestion Spend:  €%.2f / month (at €%.2f/GB)\n", report.MonthlySpendEUR, report.RatePerGB)
+		if report.EgressRatePerGB > 0 {
+			lipgloss.Printf("  Est. Cloud Egress:     €%.2f / month (at €%.3f/GB)\n", report.MonthlyEgressEUR, report.EgressRatePerGB)
+			lipgloss.Printf("  Est. Total Spend:      €%.2f / month\n", report.MonthlyTotalSpendEUR)
+		}
 		lipgloss.Printf("  Identifiable Bloat:    %.1f%% (%d events, %s / month)\n",
 			report.BloatPercent, report.BloatEvents, formatGB(report.BloatMonthlyGB))
 		lipgloss.Println(savingsStyle.Render(fmt.Sprintf("  Potential Savings:     €%.2f / month (€%.2f / year)",
 			report.PotentialSavingsEUR, report.AnnualSavingsEUR)))
+		if report.EgressRatePerGB > 0 {
+			lipgloss.Println(mutedStyle.Render(fmt.Sprintf("                         └─ €%.2f ingest + €%.2f cloud egress / month",
+				report.IngestionSavingsEUR, report.EgressSavingsEUR)))
+		}
 	} else {
 		lipgloss.Printf("  Identifiable Bloat:    %.1f%% (%d events, %s)\n",
 			report.BloatPercent, report.BloatEvents, formatBytes(report.BloatBytes))
-		lipgloss.Println(mutedStyle.Render(fmt.Sprintf("  Rate Configured:       €%.2f/GB (pass --duration e.g. 5m to estimate monthly € savings)",
-			report.RatePerGB)))
+		if report.EgressRatePerGB > 0 {
+			lipgloss.Println(mutedStyle.Render(fmt.Sprintf("  Rates Configured:      €%.2f/GB ingest + €%.3f/GB egress (pass --duration e.g. 5m to estimate € savings)",
+				report.RatePerGB, report.EgressRatePerGB)))
+		} else {
+			lipgloss.Println(mutedStyle.Render(fmt.Sprintf("  Rate Configured:       €%.2f/GB (pass --duration e.g. 5m to estimate monthly € savings)",
+				report.RatePerGB)))
+		}
 	}
 
 	lipgloss.Println(sectionStyle.Render("TOP NOISY PATTERNS (Safe to sample/drop)"))
@@ -104,7 +120,7 @@ func RenderAuditReport(report AuditReport) {
 	}
 
 	lipgloss.Println()
-	lipgloss.Println(mutedStyle.Render("Tip: All analysis ran 100% locally in memory. Pass --rate and --duration to refine cost projections."))
+	lipgloss.Println(mutedStyle.Render("Tip: All analysis ran 100% locally in memory. Pass --provider, --cloud, --egress-rate, or --rate to refine cost projections."))
 }
 
 func piiLabel(t PIIType) string {

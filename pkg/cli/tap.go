@@ -29,7 +29,11 @@ type TapOptions struct {
 	Port             int
 	GRPCPort         int
 	Duration         time.Duration
+	Provider         string
+	Cloud            string
 	RatePerGB        float64
+	EgressRatePerGB  float64
+	EgressRateSet    bool
 	ExportConfigPath string
 	Format           string
 	FailOnPII        bool
@@ -60,8 +64,19 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	if opts.Duration <= 0 {
 		opts.Duration = 5 * time.Minute
 	}
-	if opts.RatePerGB <= 0 {
-		opts.RatePerGB = defaultRatePerGB
+	auditOpts := AuditOptions{
+		Provider:         opts.Provider,
+		Cloud:            opts.Cloud,
+		RatePerGB:        opts.RatePerGB,
+		EgressRatePerGB:  opts.EgressRatePerGB,
+		EgressRateSet:    opts.EgressRateSet,
+		SampleDuration:   opts.Duration,
+		ExportConfigPath: opts.ExportConfigPath,
+		Format:           opts.Format,
+		FailOnPII:        opts.FailOnPII,
+	}
+	if _, _, _, err := ResolvePricing(auditOpts); err != nil {
+		return err
 	}
 
 	ctx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -71,10 +86,7 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	defer cancelTimeout()
 
 	var mu sync.Mutex
-	agg := NewAuditAggregator(AuditOptions{
-		RatePerGB:      opts.RatePerGB,
-		SampleDuration: opts.Duration,
-	})
+	agg := NewAuditAggregator(auditOpts)
 
 	handler := newTapHandler(&mu, agg)
 	httpAddr := fmt.Sprintf("127.0.0.1:%d", opts.Port)
@@ -163,13 +175,8 @@ func Tap(ctx context.Context, opts TapOptions) error {
 	report := agg.Report()
 	mu.Unlock()
 
-	return finishAuditReport(report, AuditOptions{
-		RatePerGB:        opts.RatePerGB,
-		SampleDuration:   elapsed.Round(time.Second),
-		ExportConfigPath: opts.ExportConfigPath,
-		Format:           opts.Format,
-		FailOnPII:        opts.FailOnPII,
-	})
+	auditOpts.SampleDuration = elapsed.Round(time.Second)
+	return finishAuditReport(report, auditOpts)
 }
 
 func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {

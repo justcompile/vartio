@@ -76,11 +76,11 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 		t.Fatalf("expected IBAN finding from stdin stream, got:\n%s", string(stdinOut))
 	}
 
-	// Verify `vartio demo --format json` produces valid AuditReport JSON
-	demoCmd := exec.Command(binPath, "demo", "--format", "json")
+	// Verify `vartio demo --provider newrelic --format json` resolves preset vendor profile + egress
+	demoCmd := exec.Command(binPath, "demo", "--provider", "newrelic", "--format", "json")
 	demoOut, err := demoCmd.Output()
 	if err != nil {
-		t.Fatalf("vartio demo --format json failed: %v", err)
+		t.Fatalf("vartio demo --provider newrelic --format json failed: %v", err)
 	}
 	var demoReport cli.AuditReport
 	if err := json.Unmarshal(demoOut, &demoReport); err != nil {
@@ -88,6 +88,30 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 	}
 	if demoReport.TotalEvents < 5000 || len(demoReport.Findings) < 4 {
 		t.Fatalf("unexpected demo report metrics: total=%d findings=%d", demoReport.TotalEvents, len(demoReport.Findings))
+	}
+	if demoReport.Provider != "New Relic (EU)" || demoReport.RatePerGB != 0.35 || demoReport.EgressRatePerGB != 0.09 {
+		t.Fatalf("unexpected New Relic preset pricing in JSON report: provider=%q rate=%.2f egress=%.2f",
+			demoReport.Provider, demoReport.RatePerGB, demoReport.EgressRatePerGB)
+	}
+
+	// Verify scaled dataset generation (`--scale 5` -> 31,025 events) + analyze streaming
+	scaledPath := filepath.Join(dir, "scaled.ndjson")
+	scaleCmd := exec.Command(binPath, "demo", "--scale", "5", "--write-sample", scaledPath, "--format", "json")
+	if out, err := scaleCmd.CombinedOutput(); err != nil {
+		t.Fatalf("vartio demo --scale 5 failed: %v\n%s", err, string(out))
+	}
+	scaledAnalyze := exec.Command(binPath, "analyze", "--file", scaledPath, "--provider", "datadog", "--cloud", "aws-nat", "--format", "json")
+	scaledOut, err := scaledAnalyze.Output()
+	if err != nil {
+		t.Fatalf("vartio analyze on scaled dataset failed: %v", err)
+	}
+	var scaledReport cli.AuditReport
+	if err := json.Unmarshal(scaledOut, &scaledReport); err != nil {
+		t.Fatalf("unmarshal scaled JSON output: %v", err)
+	}
+	if scaledReport.TotalEvents != 31025 || scaledReport.BloatEvents != 18000 || scaledReport.EgressSavingsEUR <= 0 {
+		t.Fatalf("unexpected scaled report metrics: total=%d bloat=%d egressSavings=%.2f",
+			scaledReport.TotalEvents, scaledReport.BloatEvents, scaledReport.EgressSavingsEUR)
 	}
 
 	// Verify `--fail-on-pii` exits with non-zero code when PII is present

@@ -36,10 +36,52 @@ jobs:
         run: go test -bench=. -benchmem -run=^$ ./pkg/cli
 
       - name: Build Binary
-        run: go build -o /dev/null .
+        run: go build -o vartio .
+
+      - name: High-Volume File (.gz), Stdin & Live Tap E2E (62k+ events)
+        run: |
+          # 1. Generate 62,050 realistic multi-service events (~10.5 MB NDJSON)
+          ./vartio demo --scale 10 --write-sample high-vol.ndjson --format json > /dev/null
+          wc -l high-vol.ndjson
+          gzip -k high-vol.ndjson
+
+          # 2. Stream compressed .ndjson.gz and assert exact high-volume metrics
+          ./vartio analyze \
+            --file high-vol.ndjson.gz \
+            --duration 50s \
+            --provider datadog \
+            --cloud aws-nat \
+            --export-config high-vol-policy.yaml \
+            --format json > analyze-report.json
+
+          jq -e '.total_events == 62050' analyze-report.json
+          jq -e '.bloat_events == 36000' analyze-report.json
+          jq -e '.egress_savings_eur > 0 and .potential_savings_eur > .ingestion_savings_eur' analyze-report.json
+          jq -e '(.findings | length) == 6' analyze-report.json
+          grep -q "action: drop" high-vol-policy.yaml
+
+          # 3. Stream all 62,050 events into live `vartio tap` listener in batches
+          split -l 10000 high-vol.ndjson tap_batch_
+          ./vartio tap --otlp-port 14318 --grpc-port 0 --duration 6s --provider datadog --format json > tap-report.json &
+          TAP_PID=$!
+
+          for i in $(seq 1 20); do
+            if nc -z 127.0.0.1 14318 2>/dev/null; then break; fi
+            sleep 0.1
+          done
+
+          for batch in tap_batch_*; do
+            curl -fsS -X POST "http://127.0.0.1:14318/v1/logs" \
+              -H "Content-Type: application/x-ndjson" \
+              --data-binary "@${batch}" > /dev/null
+          done
+
+          wait "$TAP_PID"
+          jq -e '.total_events == 62050' tap-report.json
+          jq -e '.bloat_events == 36000' tap-report.json
 
   k8s-e2e:
-    name: Kubernetes Live Stream E2E (kind)
+    name: Kubernetes High-Volume Live Stream E2E (kind)
     runs-on: ubuntu-latest
     needs: test
     steps:
@@ -58,18 +100,138 @@ jobs:
       - name: Create kind cluster
         uses: helm/kind-action@v1
 
-      - name: Deploy sample logging pod
+      - name: Deploy multi-service high-throughput logging workloads (6 pods)
         run: |
           kubectl create namespace staging
-          kubectl -n staging run sample-app --image=busybox:1.36 --restart=Never \
-            --labels="app.kubernetes.io/name=checkout-api" \
-            -- /bin/sh -c 'while true; do echo "GET /healthz 200 OK"; echo "User mikko@example.fi paid via FI2112345600000785"; sleep 1; done'
-          kubectl -n staging wait --for=condition=Ready pod/sample-app --timeout=90s
 
-      - name: Run vartio k8s against live cluster
+          cat <<'EOF' | kubectl -n staging apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: edge-ingress
+          spec:
+            replicas: 3
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: edge-ingress
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: edge-ingress
+              spec:
+                containers:
+                  - name: proxy
+                    image: busybox:1.36
+                    command: ["/bin/sh", "-c"]
+                    args:
+                      - |
+                        i=0
+                        while true; do
+                          j=0
+                          while [ $j -lt 80 ]; do
+                            echo "GET /healthz HTTP/1.1 200 OK kube-probe/1.31 seq=$i"
+                            echo "GET /readyz HTTP/1.1 200 OK kube-probe/1.31 seq=$i"
+                            i=$((i + 1))
+                            j=$((j + 1))
+                          done
+                          echo "Upstream retry Authorization=Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaS11c2VyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+                          sleep 0.2
+                        done
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: pricing-engine
+          spec:
+            replicas: 2
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: pricing-engine
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: pricing-engine
+              spec:
+                containers:
+                  - name: worker
+                    image: busybox:1.36
+                    command: ["/bin/sh", "-c"]
+                    args:
+                      - |
+                        i=0
+                        while true; do
+                          j=0
+                          while [ $j -lt 60 ]; do
+                            echo "{\"level\":\"DEBUG\",\"message\":\"Cache miss for key=session_${i} in region eu-north-1a\"}"
+                            echo "{\"level\":\"INFO\",\"status_code\":200,\"latency_ms\":11,\"message\":\"Quote computed id=${i}\"}"
+                            i=$((i + 1))
+                            j=$((j + 1))
+                          done
+                          sleep 0.2
+                        done
+          ---
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: kyc-billing
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app.kubernetes.io/name: kyc-billing
+            template:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: kyc-billing
+              spec:
+                containers:
+                  - name: api
+                    image: busybox:1.36
+                    command: ["/bin/sh", "-c"]
+                    args:
+                      - |
+                        i=0
+                        while true; do
+                          j=0
+                          while [ $j -lt 25 ]; do
+                            echo "{\"client_ip\":\"84.249.12.45\",\"message\":\"Verified customer+$i@nordiccorp.fi HETU 131052-308T Y-tunnus 0112038-9 IBAN FI2112345600000785\"}"
+                            i=$((i + 1))
+                            j=$((j + 1))
+                          done
+                          sleep 0.2
+                        done
+          EOF
+
+          kubectl -n staging rollout status deployment/edge-ingress --timeout=90s
+          kubectl -n staging rollout status deployment/pricing-engine --timeout=90s
+          kubectl -n staging rollout status deployment/kyc-billing --timeout=90s
+
+      - name: Stream & audit high-volume live cluster logs
         run: |
-          ./vartio k8s --namespace staging --duration 8s --export-config k8s-policy.yaml | tee k8s-report.txt
-          grep -q "checkout-api" k8s-report.txt
-          grep -q "Valid Finnish IBANs" k8s-report.txt
+          # Capture structured JSON report over an 8s multi-pod burst
+          ./vartio k8s \
+            --namespace staging \
+            --duration 8s \
+            --provider datadog \
+            --cloud aws-nat \
+            --export-config k8s-policy.yaml \
+            --format json > k8s-report.json
+
+          echo "Total Kubernetes events streamed:"
+          jq '.total_events' k8s-report.json
+
+          # Verify thousands of events were ingested across all 3 services + PII & noise rules
+          jq -e '.total_events >= 3000' k8s-report.json
+          jq -e '.bloat_events >= 1500' k8s-report.json
+          jq -e '.egress_savings_eur > 0' k8s-report.json
+          jq -e 'any(.findings[]; .type == "hetu" and .service == "kyc-billing")' k8s-report.json
+          jq -e 'any(.findings[]; .type == "ytunnus" and .service == "kyc-billing")' k8s-report.json
+          jq -e 'any(.findings[]; .type == "iban" and .service == "kyc-billing")' k8s-report.json
+          jq -e 'any(.findings[]; .type == "jwt" and .service == "edge-ingress")' k8s-report.json
+
           grep -q "action: drop" k8s-policy.yaml
+          grep -q "type: hetu" k8s-policy.yaml
           grep -q "type: iban" k8s-policy.yaml
+
+          # Also render human-readable table report into job logs
+          ./vartio k8s --namespace staging --duration 3s --provider datadog --cloud aws-nat

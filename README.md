@@ -55,32 +55,63 @@ zcat prod-logs.jsonl.gz | vartio analyze --file - --duration 1h
 Flags:
 - `--file` — Path to exported JSON array or NDJSON/JSONL file (plain or `.gz` gzipped), or `-` for `stdin`
 - `--duration` — Sample window represented by the file for 30-day extrapolation (e.g. `5m`, `1h`); if omitted, `vartio` infers the span from event timestamps when available
-- `--rate` — Ingestion cost per GB in EUR (default `2.50`)
+- `--provider` — Preset vendor pricing + egress profile (`datadog`, `splunk`, `dynatrace`, `elastic`, `cloudwatch`, `grafana`, `newrelic`)
+- `--cloud` — Preset cloud egress topology (`aws`, `aws-nat`, `gcp`, `azure`, `none`)
+- `--rate` — Vendor ingestion + indexing cost per GB in EUR (default `2.50`; overrides `--provider` rate)
+- `--egress-rate` — Cloud network egress cost per GB in EUR (overrides `--provider` / `--cloud` egress)
 - `--format` — Output format: `table` (default) or `json`
 - `--fail-on-pii` — Exit with a non-zero status code if unmasked PII or secrets are detected (ideal for CI/CD gates)
 - `--export-config` — Optional path to write a YAML gateway policy file (e.g. `vartio-policy.yaml`)
+
+### Preset Vendor & Cloud Egress Profiles (`--provider` & `--cloud`)
+
+Pass `--provider <name>` and/or `--cloud <topology>` on `analyze`, `tap`, `k8s`, or `demo` to model both vendor observability charges and source-cloud network/NAT egress (with separate ingest vs. egress savings broken out in the report):
+
+| `--provider` | Profile | Vendor Rate (€/GB) | Default Egress (€/GB) | Notes |
+|---|---|---:|---:|---|
+| `datadog` | Datadog (EU) | `€2.50` | `€0.09` | Blended ingest + 15d standard indexing + cloud egress |
+| `splunk` | Splunk Cloud | `€3.00` | `€0.09` | Typical workload/ingest tier + cloud egress |
+| `dynatrace` | Dynatrace Grail | `€1.85` | `€0.09` | Log Management & Analytics ingest + retention + cloud egress |
+| `elastic` | Elastic Cloud | `€1.10` | `€0.09` | Managed hot/warm storage equivalent + cloud egress |
+| `cloudwatch` | AWS CloudWatch (EU) | `€0.57` | `€0.00` | Standard log ingestion in `eu-north-1` / `eu-central-1` (intra-region) |
+| `grafana` | Grafana Cloud Logs | `€0.50` | `€0.09` | Grafana Cloud Loki ingestion + cloud egress |
+| `newrelic` | New Relic (EU) | `€0.35` | `€0.09` | Standard data ingest + cloud egress |
+
+| `--cloud` | Egress Profile | Egress Rate (€/GB) | Notes |
+|---|---|---:|---|
+| `aws` | AWS Internet Egress | `€0.085` | Standard AWS EU internet data transfer out (~$0.09/GB) |
+| `aws-nat` | AWS NAT Gateway + Egress | `€0.130` | Private subnet via AWS NAT Gateway ($0.045/GB) + internet egress ($0.09/GB) |
+| `gcp` | GCP Internet Egress | `€0.110` | Google Cloud EU internet egress (~$0.12/GB) |
+| `azure` | Azure Internet Egress | `€0.080` | Azure EU internet data transfer out (~$0.087/GB) |
+| `none` | Zero Egress (PrivateLink / Same-VPC) | `€0.000` | Intra-VPC, PrivateLink, or self-hosted collector |
+
+Examples:
+```bash
+vartio demo --provider datadog --cloud aws-nat
+vartio analyze --file logs.json --duration 5m --rate 1.90 --egress-rate 0.12
+vartio analyze --file logs.json --duration 5m --provider newrelic --cloud none
+```
 
 ### 2. Passively tap local OTLP/HTTP & OTLP/gRPC logs
 
 Listen locally on `127.0.0.1:4318` (OTLP/HTTP Protobuf, JSON, or NDJSON with optional gzip) and `127.0.0.1:4317` (OTLP/gRPC with optional gzip) for a sampling window (or press `Ctrl+C` early to render the report immediately):
 
 ```bash
-vartio tap --otlp-port 4318 --grpc-port 4317 --duration 5m --rate 2.50
+vartio tap --otlp-port 4318 --grpc-port 4317 --duration 5m --provider datadog
 ```
 
 Flags:
 - `--otlp-port` — Local port to listen on for OTLP/HTTP (default `4318`)
 - `--grpc-port` — Local port to listen on for OTLP/gRPC (default `4317`; set `0` to disable)
 - `--duration` — Sampling duration (default `5m`)
-- `--rate` — Ingestion cost per GB in EUR (default `2.50`)
-- `--export-config` — Optional path to write a YAML gateway policy file
+- `--provider`, `--cloud`, `--rate`, `--egress-rate`, `--format`, `--fail-on-pii`, `--export-config` — Same as `analyze`
 
 ### 3. Stream Kubernetes pod logs in read-only mode
 
 Stream logs from running pods in a namespace using your local kubeconfig without installing anything into the cluster:
 
 ```bash
-vartio k8s --namespace staging --duration 5m --rate 2.50
+vartio k8s --namespace staging --duration 5m --provider datadog --cloud aws-nat
 ```
 
 Flags:
@@ -88,8 +119,7 @@ Flags:
 - `-l, --selector` — Optional Kubernetes label selector (e.g. `app=checkout`)
 - `--kubeconfig` — Optional path to kubeconfig (defaults to `KUBECONFIG` / `~/.kube/config`)
 - `--duration` — Sampling duration (default `5m`)
-- `--rate` — Ingestion cost per GB in EUR (default `2.50`)
-- `--export-config` — Optional path to write a YAML gateway policy file
+- `--provider`, `--cloud`, `--rate`, `--egress-rate`, `--format`, `--fail-on-pii`, `--export-config` — Same as `analyze`
 
 ---
 

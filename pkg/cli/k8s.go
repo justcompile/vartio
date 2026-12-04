@@ -25,7 +25,11 @@ type K8sOptions struct {
 	LabelSelector    string
 	Kubeconfig       string
 	Duration         time.Duration
+	Provider         string
+	Cloud            string
 	RatePerGB        float64
+	EgressRatePerGB  float64
+	EgressRateSet    bool
 	ExportConfigPath string
 	Format           string
 	FailOnPII        bool
@@ -37,8 +41,19 @@ func K8s(ctx context.Context, opts K8sOptions) error {
 	if opts.Duration <= 0 {
 		opts.Duration = 5 * time.Minute
 	}
-	if opts.RatePerGB <= 0 {
-		opts.RatePerGB = defaultRatePerGB
+	auditOpts := AuditOptions{
+		Provider:         opts.Provider,
+		Cloud:            opts.Cloud,
+		RatePerGB:        opts.RatePerGB,
+		EgressRatePerGB:  opts.EgressRatePerGB,
+		EgressRateSet:    opts.EgressRateSet,
+		SampleDuration:   opts.Duration,
+		ExportConfigPath: opts.ExportConfigPath,
+		Format:           opts.Format,
+		FailOnPII:        opts.FailOnPII,
+	}
+	if _, _, _, err := ResolvePricing(auditOpts); err != nil {
+		return err
 	}
 
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -82,10 +97,7 @@ func K8s(ctx context.Context, opts K8sOptions) error {
 	defer cancelTimeout()
 
 	var mu sync.Mutex
-	agg := NewAuditAggregator(AuditOptions{
-		RatePerGB:      opts.RatePerGB,
-		SampleDuration: opts.Duration,
-	})
+	agg := NewAuditAggregator(auditOpts)
 
 	start := time.Now()
 	fmt.Fprintf(os.Stderr, "Streaming logs from %d pod(s) in namespace %q for %s (Ctrl+C to stop early)...\n",
@@ -149,13 +161,8 @@ func K8s(ctx context.Context, opts K8sOptions) error {
 	report := agg.Report()
 	mu.Unlock()
 
-	return finishAuditReport(report, AuditOptions{
-		RatePerGB:        opts.RatePerGB,
-		SampleDuration:   elapsed.Round(time.Second),
-		ExportConfigPath: opts.ExportConfigPath,
-		Format:           opts.Format,
-		FailOnPII:        opts.FailOnPII,
-	})
+	auditOpts.SampleDuration = elapsed.Round(time.Second)
+	return finishAuditReport(report, auditOpts)
 }
 
 func inferPodServiceName(pod corev1.Pod) string {

@@ -12,7 +12,11 @@ const (
 )
 
 type AuditOptions struct {
-	RatePerGB        float64
+	Provider         string  // Optional vendor preset: datadog, splunk, dynatrace, elastic, cloudwatch, grafana, newrelic
+	Cloud            string  // Optional cloud egress preset: aws, aws-nat, gcp, azure, none
+	RatePerGB        float64 // Vendor ingestion+indexing EUR/GB (0 = use provider preset or default 2.50)
+	EgressRatePerGB  float64 // Optional cloud egress EUR/GB
+	EgressRateSet    bool    // True when --egress-rate was explicitly passed on CLI
 	SampleDuration   time.Duration
 	ExportConfigPath string
 	Format           string // "table" (default) or "json"
@@ -36,21 +40,27 @@ type PIIFinding struct {
 }
 
 type AuditReport struct {
-	TotalEvents         int           `json:"total_events"`
-	TotalBytes          int64         `json:"total_bytes"`
-	BloatEvents         int           `json:"bloat_events"`
-	BloatBytes          int64         `json:"bloat_bytes"`
-	BloatPercent        float64       `json:"bloat_percent"`
-	SampleDuration      time.Duration `json:"sample_duration_ns"`
-	Extrapolated        bool          `json:"extrapolated"`
-	RatePerGB           float64       `json:"rate_per_gb_eur"`
-	MonthlyGB           float64       `json:"monthly_gb"`
-	BloatMonthlyGB      float64       `json:"bloat_monthly_gb"`
-	MonthlySpendEUR     float64       `json:"monthly_spend_eur"`
-	PotentialSavingsEUR float64       `json:"potential_savings_eur"`
-	AnnualSavingsEUR    float64       `json:"annual_savings_eur"`
-	TopNoisyPatterns    []PatternStat `json:"top_noisy_patterns"`
-	Findings            []PIIFinding  `json:"findings"`
+	TotalEvents          int           `json:"total_events"`
+	TotalBytes           int64         `json:"total_bytes"`
+	BloatEvents          int           `json:"bloat_events"`
+	BloatBytes           int64         `json:"bloat_bytes"`
+	BloatPercent         float64       `json:"bloat_percent"`
+	SampleDuration       time.Duration `json:"sample_duration_ns"`
+	Extrapolated         bool          `json:"extrapolated"`
+	Provider             string        `json:"provider,omitempty"`
+	RatePerGB            float64       `json:"rate_per_gb_eur"`
+	EgressRatePerGB      float64       `json:"egress_rate_per_gb_eur,omitempty"`
+	MonthlyGB            float64       `json:"monthly_gb"`
+	BloatMonthlyGB       float64       `json:"bloat_monthly_gb"`
+	MonthlySpendEUR      float64       `json:"monthly_spend_eur"`
+	MonthlyEgressEUR     float64       `json:"monthly_egress_eur,omitempty"`
+	MonthlyTotalSpendEUR float64       `json:"monthly_total_spend_eur"`
+	IngestionSavingsEUR  float64       `json:"ingestion_savings_eur"`
+	EgressSavingsEUR     float64       `json:"egress_savings_eur,omitempty"`
+	PotentialSavingsEUR  float64       `json:"potential_savings_eur"`
+	AnnualSavingsEUR     float64       `json:"annual_savings_eur"`
+	TopNoisyPatterns     []PatternStat `json:"top_noisy_patterns"`
+	Findings             []PIIFinding  `json:"findings"`
 }
 
 type findingKey struct {
@@ -60,26 +70,33 @@ type findingKey struct {
 
 // AuditAggregator incrementally inspects streamed log events and produces an AuditReport.
 type AuditAggregator struct {
-	opts      AuditOptions
-	rate      float64
-	report    AuditReport
-	drain     *drainTree
-	findings  map[findingKey]int
-	minTS     time.Time
-	maxTS     time.Time
-	hasMinMax bool
+	opts       AuditOptions
+	rate       float64
+	egressRate float64
+	report     AuditReport
+	drain      *drainTree
+	findings   map[findingKey]int
+	minTS      time.Time
+	maxTS      time.Time
+	hasMinMax  bool
 }
 
 // NewAuditAggregator creates a streaming aggregator with the given options.
 func NewAuditAggregator(opts AuditOptions) *AuditAggregator {
-	rate := opts.RatePerGB
-	if rate <= 0 {
+	rate, egressRate, providerLabel, err := ResolvePricing(opts)
+	if err != nil {
+		// Callers validating CLI input check ResolvePricing upfront; fall back safely if called programmatically.
 		rate = defaultRatePerGB
 	}
 	return &AuditAggregator{
-		opts:     opts,
-		rate:     rate,
-		report:   AuditReport{RatePerGB: rate},
+		opts:       opts,
+		rate:       rate,
+		egressRate: egressRate,
+		report: AuditReport{
+			Provider:        providerLabel,
+			RatePerGB:       rate,
+			EgressRatePerGB: egressRate,
+		},
 		drain:    newDrainTree(),
 		findings: make(map[findingKey]int),
 	}
@@ -143,7 +160,11 @@ func (a *AuditAggregator) Report() AuditReport {
 	report.MonthlyGB = (float64(report.TotalBytes) * scale) / bytesPerGB
 	report.BloatMonthlyGB = (float64(report.BloatBytes) * scale) / bytesPerGB
 	report.MonthlySpendEUR = report.MonthlyGB * a.rate
-	report.PotentialSavingsEUR = report.BloatMonthlyGB * a.rate
+	report.MonthlyEgressEUR = report.MonthlyGB * a.egressRate
+	report.MonthlyTotalSpendEUR = report.MonthlySpendEUR + report.MonthlyEgressEUR
+	report.IngestionSavingsEUR = report.BloatMonthlyGB * a.rate
+	report.EgressSavingsEUR = report.BloatMonthlyGB * a.egressRate
+	report.PotentialSavingsEUR = report.IngestionSavingsEUR + report.EgressSavingsEUR
 	report.AnnualSavingsEUR = report.PotentialSavingsEUR * 12
 
 	noisyList := make([]PatternStat, 0)
