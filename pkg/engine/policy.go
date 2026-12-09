@@ -17,8 +17,8 @@ import (
 
 const (
 	DefaultHealthCheckException = `status_code >= 400 || latency_ms >= 1000 || error != "" || level in ["ERROR", "FATAL", "CRITICAL"]`
-	DefaultDebugException       = `status_code >= 500 || error != ""`
-	DefaultOversizedException   = `status_code >= 500 || level in ["ERROR", "FATAL", "CRITICAL"]`
+	DefaultDebugException       = `status_code >= 500 || error != "" || level in ["ERROR", "FATAL", "CRITICAL"]`
+	DefaultOversizedException   = `status_code >= 500 || error != "" || level in ["ERROR", "FATAL", "CRITICAL"]`
 )
 
 // EvalContext exposes structured event fields to `when` and `unless` rule expressions.

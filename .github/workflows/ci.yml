@@ -107,6 +107,24 @@ jobs:
           kill -TERM "$PROXY_PID"
           wait "$PROXY_PID" || true
 
+      - name: Wild Loghub Corpus Golden Manifest E2E (14k+ real-world lines)
+        run: |
+          mkdir -p /tmp/loghub
+          BASE_URL="https://raw.githubusercontent.com/logpai/loghub/master"
+          for ds in \
+            "Apache/Apache_2k.log" \
+            "Linux/Linux_2k.log" \
+            "OpenStack/OpenStack_2k.log" \
+            "Spark/Spark_2k.log" \
+            "HDFS/HDFS_2k.log" \
+            "Proxifier/Proxifier_2k.log" \
+            "Zookeeper/Zookeeper_2k.log"; do
+            fname="$(basename "$ds")"
+            curl -fsSL "${BASE_URL}/${ds}" -o "/tmp/loghub/${fname}"
+          done
+          wc -l /tmp/loghub/*.log
+          VARTIO_WILD_LOG_DIR=/tmp/loghub go test -v -run TestWildCorpusBinaryE2E ./cmd
+
   k8s-e2e:
     name: Kubernetes High-Volume Live Stream E2E (kind)
     runs-on: ubuntu-latest
