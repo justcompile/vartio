@@ -5,6 +5,7 @@ go 1.27.1
 require (
 	charm.land/lipgloss/v2 v2.1.1
 	github.com/cloudflare/ahocorasick v0.0.0-20240916140611-054963ec9396
+	github.com/expr-lang/expr v1.18.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	go.opentelemetry.io/proto/otlp v1.11.1
