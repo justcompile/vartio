@@ -41,10 +41,20 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 		if class == "" {
 			class = "noise"
 		}
+		var unlessExpr string
+		switch class {
+		case "health_check":
+			unlessExpr = engine.DefaultHealthCheckException
+		case "debug_log":
+			unlessExpr = engine.DefaultDebugException
+		case "oversized_payload":
+			unlessExpr = engine.DefaultOversizedException
+		}
 		policy.DropPatterns = append(policy.DropPatterns, DropPatternRule{
 			Template: p.Template,
 			Class:    class,
 			Action:   "drop",
+			Unless:   unlessExpr,
 		})
 	}
 

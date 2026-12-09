@@ -1,0 +1,218 @@
+package engine
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestHealthCheckAndDebugSafetyExceptions(t *testing.T) {
+	rules, err := CompileRuleEngine(DefaultPolicy())
+	if err != nil {
+		t.Fatalf("CompileRuleEngine(DefaultPolicy): %v", err)
+	}
+
+	t.Run("drops healthy 200 OK health check", func(t *testing.T) {
+		ev := map[string]any{"service": "edge", "message": "GET /healthz HTTP/1.1 200 OK"}
+		res := InspectLogEvent(ev)
+		if res.Keep {
+			t.Fatal("expected 200 OK healthz to be flagged as bloat in audit")
+		}
+		ctx := BuildEvalContext(ev, res.NoiseReason)
+		if !rules.ShouldDropContext(ctx) {
+			t.Fatal("expected 200 OK healthz to be dropped by DefaultPolicy")
+		}
+	})
+
+	t.Run("preserves 503 health check inferred from plain-text message", func(t *testing.T) {
+		ev := map[string]any{"service": "edge", "message": "GET /healthz HTTP/1.1 503 Service Unavailable"}
+		res := InspectLogEvent(ev)
+		if !res.Keep {
+			t.Fatal("expected 503 healthz NOT to be classified as droppable bloat")
+		}
+		ctx := BuildEvalContext(ev, "health_check")
+		if rules.ShouldDropContext(ctx) {
+			t.Fatal("expected 503 healthz to trigger DefaultPolicy 'unless' exception and be KEPT")
+		}
+	})
+
+	t.Run("preserves slow probe (latency_ms >= 1000) and debug log with error field", func(t *testing.T) {
+		slowProbe := BuildEvalContext(map[string]any{
+			"service":    "edge",
+			"latency_ms": 1420,
+			"message":    "GET /readyz 200 OK",
+		}, "health_check")
+		if rules.ShouldDropContext(slowProbe) {
+			t.Fatal("expected slow probe (1420ms) to be kept by latency_ms exception")
+		}
+
+		errDebug := map[string]any{
+			"service": "worker",
+			"level":   "DEBUG",
+			"error":   "connection reset by peer",
+			"message": "retrying upstream rpc",
+		}
+		if res := InspectLogEvent(errDebug); !res.Keep {
+			t.Fatal("expected DEBUG log with non-empty error field to be kept in audit")
+		}
+		if rules.ShouldDropContext(BuildEvalContext(errDebug, "debug_log")) {
+			t.Fatal("expected DEBUG log with error field to be kept by policy exception")
+		}
+	})
+}
+
+func TestCustomDSLWhenUnlessKeepAndPIIConditions(t *testing.T) {
+	pol := Policy{
+		Version: "1",
+		DropPatterns: []DropPatternRule{
+			{
+				Name:   "always-keep-vip-or-canary",
+				Action: "keep",
+				When:   `service == "canary-api" || fields["vip"] == true`,
+			},
+			{
+				Name:   "drop-noisy-bot-200s",
+				Action: "drop",
+				When:   `fields["user_agent"] startsWith "StatusCake" && status_code == 200`,
+				Unless: `latency_ms > 800`,
+			},
+		},
+		PIIRules: []PIIRedactRule{
+			{
+				Type:   PIIEmail,
+				Action: "allow",
+				When:   `env == "sandbox"`,
+			},
+			{
+				Type:   PIIEmail,
+				Action: "hash",
+			},
+		},
+	}
+
+	rules, err := CompileRuleEngine(pol)
+	if err != nil {
+		t.Fatalf("CompileRuleEngine: %v", err)
+	}
+
+	// 1. Bot 200 fast -> dropped
+	botFast := BuildEvalContext(map[string]any{
+		"service":     "web",
+		"status_code": 200,
+		"latency_ms":  45,
+		"user_agent":  "StatusCake/1.0",
+		"message":     "GET /pricing",
+	}, "")
+	if !rules.ShouldDropContext(botFast) {
+		t.Fatal("expected fast StatusCake 200 log to be dropped")
+	}
+
+	// 2. Bot 200 slow -> kept via `unless: latency_ms > 800`
+	botSlow := botFast
+	botSlow.LatencyMs = 950
+	if rules.ShouldDropContext(botSlow) {
+		t.Fatal("expected slow StatusCake log to be kept via unless exception")
+	}
+
+	// 3. Canary service -> kept via earlier `action: keep` rule even if user_agent is StatusCake
+	canary := BuildEvalContext(map[string]any{
+		"service":     "canary-api",
+		"status_code": 200,
+		"latency_ms":  10,
+		"user_agent":  "StatusCake/1.0",
+	}, "")
+	if rules.ShouldDropContext(canary) {
+		t.Fatal("expected canary-api event to be preserved by preceding 'keep' rule")
+	}
+
+	// 4. Conditional PII rule (`env == "sandbox"` -> allow, `"prod"` -> hash)
+	if got := rules.ActionForPIIContext(EvalContext{Service: "billing", Env: "sandbox"}, PIIEmail); got != "allow" {
+		t.Fatalf("expected sandbox email action 'allow', got %q", got)
+	}
+	if got := rules.ActionForPIIContext(EvalContext{Service: "billing", Env: "prod"}, PIIEmail); got != "hash" {
+		t.Fatalf("expected prod email action 'hash', got %q", got)
+	}
+}
+
+func TestTraceAwareDeterministicSampling(t *testing.T) {
+	rules, err := CompileRuleEngine(Policy{
+		Version: "1",
+		DropPatterns: []DropPatternRule{
+			{
+				Name:       "sample-debug-25pct",
+				Class:      "debug_log",
+				Action:     "sample",
+				SampleRate: 0.25,
+				Unless:     `error != ""`,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompileRuleEngine: %v", err)
+	}
+
+	// 1. All log events sharing a TraceID must receive the exact same decision
+	for i := 0; i < 50; i++ {
+		tid := fmt.Sprintf("4bf92f3577b34da6a3ce929d0e0e%04x", i)
+		firstDrop := rules.ShouldDropContext(EvalContext{Class: "debug_log", TraceID: tid, Message: "step 1"})
+		for step := 2; step <= 5; step++ {
+			got := rules.ShouldDropContext(EvalContext{Class: "debug_log", TraceID: tid, Message: fmt.Sprintf("step %d", step)})
+			if got != firstDrop {
+				t.Fatalf("trace %s had inconsistent sample decision on step %d", tid, step)
+			}
+		}
+	}
+
+	// 2. Across 2,000 distinct traces, kept rate should be ~25% (within [20%, 30%])
+	kept := 0
+	const total = 2000
+	for i := 0; i < total; i++ {
+		tid := fmt.Sprintf("trace-%06d", i)
+		if !rules.ShouldDropContext(EvalContext{Class: "debug_log", TraceID: tid}) {
+			kept++
+		}
+	}
+	if kept < 400 || kept > 600 {
+		t.Fatalf("expected ~500 kept traces at 25%% sample_rate, got %d/%d", kept, total)
+	}
+}
+
+func TestCompileRuleEngineRejectsInvalidExpressions(t *testing.T) {
+	_, err := CompileRuleEngine(Policy{
+		Version: "1",
+		DropPatterns: []DropPatternRule{
+			{Class: "health_check", Action: "drop", Unless: `status_code >= "not_a_number"`},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected type error when comparing int status_code to string")
+	}
+
+	_, err = CompileRuleEngine(Policy{
+		Version: "1",
+		DropPatterns: []DropPatternRule{
+			{Class: "debug_log", Action: "sample", SampleRate: 1.5},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error for out-of-range sample_rate 1.5")
+	}
+}
+
+func BenchmarkRuleEngineWithUnlessExpr(b *testing.B) {
+	rules, err := CompileRuleEngine(DefaultPolicy())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := EvalContext{
+		Service:    "edge-ingress",
+		Level:      "INFO",
+		Class:      "health_check",
+		StatusCode: 200,
+		LatencyMs:  2,
+		Message:    "GET /healthz HTTP/1.1 200 OK",
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rules.ShouldDropContext(ctx)
+	}
+}

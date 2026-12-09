@@ -667,11 +667,60 @@ func inspectLogEvent(fields map[string]any, buildCleaned bool) EventResult {
 		res.Keep = false
 		res.NoiseReason = "oversized_payload"
 	}
+
+	// Built-in safety exception: never classify failing probes (4xx/5xx), explicit error fields,
+	// or ERROR/FATAL/CRITICAL events as droppable bloat during audit scanning.
+	if !res.Keep && isProtectedErrorEvent(fields, res.NoiseReason) {
+		res.Keep = true
+		res.NoiseReason = ""
+	}
+
 	if res.Keep && buildCleaned {
 		res.Cleaned = cleaned
 	}
 	res.Template = extractTemplate(fields)
 	return res
+}
+
+func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
+	var statusCode int
+	var level string
+	var hasErr bool
+
+	for k, v := range fields {
+		switch normalizeKey(k) {
+		case "statuscode", "httpstatuscode", "httpresponsestatuscode", "status":
+			if code, ok := toInt(v); ok {
+				statusCode = code
+			}
+		case "level", "severity", "loglevel":
+			if s, ok := v.(string); ok {
+				level = strings.ToUpper(strings.TrimSpace(s))
+			}
+		case "error", "err", "exception":
+			if v != nil && fmtSprintFast(v) != "" {
+				hasErr = true
+			}
+		case "message", "msg", "log":
+			if s, ok := v.(string); ok && statusCode == 0 {
+				statusCode = inferHTTPStatusFromMessage(s)
+			}
+		}
+	}
+
+	if hasErr {
+		return true
+	}
+	if level == "ERROR" || level == "FATAL" || level == "CRITICAL" {
+		return true
+	}
+	if noiseReason == "health_check" && statusCode >= 400 {
+		return true
+	}
+	if statusCode >= 500 {
+		return true
+	}
+	return false
 }
 
 func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCleaned bool) map[string]any {

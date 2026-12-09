@@ -149,6 +149,41 @@ Flags:
 - `--gzip-upstream` — Gzip-compress upstream payloads >= 512 bytes (default `true`)
 - `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
 
+### 5. Policy Rules, Exceptions (`when` / `unless`), and Trace-Aware Sampling
+
+Policies exported by `--export-config` automatically include safety exceptions so failing probes (`4xx`/`5xx`), high-latency spikes, and error logs are **never** silently dropped. You can author rich boolean rules using `when` and `unless` expressions (validated at startup or via `vartio validate -p vartio-policy.yaml`):
+
+```yaml
+version: "1"
+drop_patterns:
+  # Explicit allowlist override (evaluated top-to-bottom)
+  - name: keep-canary-and-vips
+    action: keep
+    when: 'service == "canary-api" || fields["vip"] == true'
+
+  # Drop healthy probes, EXCEPT when failing or slow
+  - name: drop-healthy-probes
+    class: health_check
+    action: drop
+    unless: 'status_code >= 400 || latency_ms >= 1000 || error != ""'
+
+  # Deterministically sample 5% of routine DEBUG logs by TraceID (keeps traces intact)
+  - name: sample-routine-debug
+    class: debug_log
+    action: sample
+    sample_rate: 0.05
+    unless: 'status_code >= 500 || error != ""'
+
+pii_rules:
+  - type: hetu
+    action: redact
+  - type: email
+    action: hash
+    unless: 'env == "sandbox"'
+```
+
+Available expression variables: `service`, `level`, `message`, `class`, `status_code`, `latency_ms`, `error`, `env`, `trace_id`, `bytes`, and `fields["<key>"]`.
+
 ---
 
 ## Development & Testing

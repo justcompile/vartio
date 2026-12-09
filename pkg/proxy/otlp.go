@@ -3,14 +3,17 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // ProcessOTLPRequest filters noisy LogRecords and scrubs PII in-place on an ExportLogsServiceRequest,
@@ -19,20 +22,21 @@ func ProcessOTLPRequest(req *collectorlogspb.ExportLogsServiceRequest, rules *en
 	keptResources := make([]*logspb.ResourceLogs, 0, len(req.GetResourceLogs()))
 
 	for _, rl := range req.GetResourceLogs() {
-		service := extractOTLPService(rl)
-		actionFn := func(t engine.PIIType) string {
-			return rules.ActionForPII(service, t)
+		service, env := extractOTLPResourceMeta(rl)
+		resCtx := engine.EvalContext{Service: service, Env: env}
+		resActionFn := func(t engine.PIIType) string {
+			return rules.ActionForPIIContext(resCtx, t)
 		}
 
 		for _, attr := range rl.GetResource().GetAttributes() {
-			scrubOTLPKeyValue(attr, actionFn, metrics)
+			scrubOTLPKeyValue(attr, resActionFn, metrics)
 		}
 
 		keptScopes := make([]*logspb.ScopeLogs, 0, len(rl.GetScopeLogs()))
 		for _, sl := range rl.GetScopeLogs() {
 			keptRecords := make([]*logspb.LogRecord, 0, len(sl.GetLogRecords()))
 			for _, lr := range sl.GetLogRecords() {
-				if processOTLPLogRecord(lr, rules, actionFn, metrics) {
+				if processOTLPLogRecord(lr, service, env, rules, metrics) {
 					kept++
 					keptRecords = append(keptRecords, lr)
 				} else {
@@ -55,49 +59,177 @@ func ProcessOTLPRequest(req *collectorlogspb.ExportLogsServiceRequest, rules *en
 	return kept, dropped
 }
 
-func extractOTLPService(rl *logspb.ResourceLogs) string {
+func extractOTLPResourceMeta(rl *logspb.ResourceLogs) (service string, env string) {
+	service = "unknown"
 	for _, attr := range rl.GetResource().GetAttributes() {
-		if attr.GetKey() == "service.name" {
+		switch attr.GetKey() {
+		case "service.name":
 			if s := attr.GetValue().GetStringValue(); s != "" {
-				return s
+				service = s
+			}
+		case "deployment.environment", "deployment.environment.name", "env", "environment":
+			if s := attr.GetValue().GetStringValue(); s != "" {
+				env = s
 			}
 		}
 	}
-	return "unknown"
+	return service, env
 }
 
 func processOTLPLogRecord(
 	lr *logspb.LogRecord,
+	service string,
+	env string,
 	rules *engine.RuleEngine,
-	actionFn func(engine.PIIType) string,
 	metrics *Metrics,
 ) bool {
-	noiseReason := ""
-	sevText := strings.ToUpper(strings.TrimSpace(lr.GetSeverityText()))
-	sevNum := lr.GetSeverityNumber()
-	if sevText == "DEBUG" || sevText == "TRACE" ||
-		(sevNum >= logspb.SeverityNumber_SEVERITY_NUMBER_TRACE && sevNum <= logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG4) {
-		noiseReason = "debug_log"
-	}
+	evalCtx := buildOTLPEvalContext(lr, service, env)
 
-	bodyMsg := lr.GetBody().GetStringValue()
-	if len(bodyMsg) > engine.OversizedPayloadBytes && noiseReason == "" {
-		noiseReason = "oversized_payload"
+	actionFn := func(t engine.PIIType) string {
+		return rules.ActionForPIIContext(evalCtx, t)
 	}
 
 	bodyReason := scrubOTLPAnyValue(lr.GetBody(), actionFn, metrics)
-	if noiseReason == "" && bodyReason != "" {
-		noiseReason = bodyReason
+	if evalCtx.Class == "" && bodyReason != "" {
+		evalCtx.Class = bodyReason
 	}
 
 	for _, attr := range lr.GetAttributes() {
 		attrReason := scrubOTLPKeyValue(attr, actionFn, metrics)
-		if noiseReason == "" && attrReason != "" {
-			noiseReason = attrReason
+		if evalCtx.Class == "" && attrReason != "" {
+			evalCtx.Class = attrReason
 		}
 	}
 
-	return !rules.ShouldDrop(noiseReason, bodyMsg)
+	return !rules.ShouldDropContext(evalCtx)
+}
+
+func buildOTLPEvalContext(lr *logspb.LogRecord, service, env string) engine.EvalContext {
+	sevText := strings.ToUpper(strings.TrimSpace(lr.GetSeverityText()))
+	sevNum := lr.GetSeverityNumber()
+	if sevText == "" && sevNum != 0 {
+		sevText = sevNum.String()
+	}
+
+	noiseClass := ""
+	if sevText == "DEBUG" || sevText == "TRACE" ||
+		(sevNum >= logspb.SeverityNumber_SEVERITY_NUMBER_TRACE && sevNum <= logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG4) {
+		noiseClass = "debug_log"
+	}
+
+	bodyMsg := lr.GetBody().GetStringValue()
+	recBytes := proto.Size(lr)
+	if (len(bodyMsg) > engine.OversizedPayloadBytes || recBytes > engine.OversizedPayloadBytes) && noiseClass == "" {
+		noiseClass = "oversized_payload"
+	}
+
+	var traceHex string
+	if tid := lr.GetTraceId(); len(tid) > 0 && !isAllZeroBytes(tid) {
+		traceHex = hex.EncodeToString(tid)
+	}
+
+	var fields map[string]any
+	if attrs := lr.GetAttributes(); len(attrs) > 0 {
+		fields = make(map[string]any, len(attrs))
+	}
+
+	ctx := engine.EvalContext{
+		Service: service,
+		Env:     env,
+		Level:   sevText,
+		Message: bodyMsg,
+		Class:   noiseClass,
+		TraceID: traceHex,
+		Bytes:   recBytes,
+		Fields:  fields,
+	}
+
+	for _, attr := range lr.GetAttributes() {
+		k := attr.GetKey()
+		goVal := anyValueToNative(attr.GetValue())
+		if fields != nil {
+			fields[k] = goVal
+		}
+		switch strings.ToLower(k) {
+		case "status_code", "statuscode", "http.status_code", "http.response.status_code", "status":
+			if code, ok := anyToInt(goVal); ok {
+				ctx.StatusCode = code
+			}
+		case "latency_ms", "latencyms", "duration_ms", "http.server.duration":
+			if ms, ok := anyToFloat(goVal); ok {
+				ctx.LatencyMs = ms
+			}
+		case "error", "err", "exception.message", "exception.type":
+			if goVal != nil && ctx.Error == "" {
+				ctx.Error = fmt.Sprint(goVal)
+			}
+		case "env", "environment", "deployment.environment":
+			if s, ok := goVal.(string); ok && ctx.Env == "" {
+				ctx.Env = s
+			}
+		}
+	}
+
+	return ctx
+}
+
+func isAllZeroBytes(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func anyValueToNative(v *commonpb.AnyValue) any {
+	if v == nil {
+		return nil
+	}
+	switch val := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return val.StringValue
+	case *commonpb.AnyValue_IntValue:
+		return val.IntValue
+	case *commonpb.AnyValue_DoubleValue:
+		return val.DoubleValue
+	case *commonpb.AnyValue_BoolValue:
+		return val.BoolValue
+	default:
+		return nil
+	}
+}
+
+func anyToInt(v any) (int, bool) {
+	switch val := v.(type) {
+	case int64:
+		return int(val), true
+	case int:
+		return val, true
+	case float64:
+		return int(val), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func anyToFloat(v any) (float64, bool) {
+	switch val := v.(type) {
+	case float64:
+		return val, true
+	case int64:
+		return float64(val), true
+	case int:
+		return float64(val), true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 func scrubOTLPKeyValue(kv *commonpb.KeyValue, actionFn func(engine.PIIType) string, metrics *Metrics) string {
@@ -240,45 +372,23 @@ func ProcessJSONBatch(body []byte, rules *engine.RuleEngine, metrics *Metrics) (
 }
 
 func processJSONMapEvent(ev map[string]any, rules *engine.RuleEngine, metrics *Metrics) (map[string]any, bool) {
-	service := "unknown"
-	for _, k := range []string{"service", "service_name", "app", "application"} {
-		if s, ok := ev[k].(string); ok && s != "" {
-			service = s
-			break
-		}
+	evalCtx := engine.BuildEvalContext(ev, "")
+	if evalCtx.Level == "DEBUG" || evalCtx.Level == "TRACE" {
+		evalCtx.Class = "debug_log"
+	} else if evalCtx.Bytes > engine.OversizedPayloadBytes {
+		evalCtx.Class = "oversized_payload"
 	}
 
 	actionFn := func(t engine.PIIType) string {
-		return rules.ActionForPII(service, t)
-	}
-
-	noiseReason := ""
-	for k, v := range ev {
-		low := strings.ToLower(k)
-		if low == "level" || low == "severity" || low == "log_level" || low == "loglevel" {
-			if s, ok := v.(string); ok {
-				u := strings.ToUpper(strings.TrimSpace(s))
-				if u == "DEBUG" || u == "TRACE" {
-					noiseReason = "debug_log"
-				}
-			}
-		}
-	}
-
-	rawMsg := ""
-	for _, k := range []string{"message", "msg", "log"} {
-		if s, ok := ev[k].(string); ok && s != "" {
-			rawMsg = s
-			break
-		}
+		return rules.ActionForPIIContext(evalCtx, t)
 	}
 
 	scrubbed, fieldNoise := scrubJSONMap(ev, actionFn, metrics)
-	if noiseReason == "" && fieldNoise != "" {
-		noiseReason = fieldNoise
+	if evalCtx.Class == "" && fieldNoise != "" {
+		evalCtx.Class = fieldNoise
 	}
 
-	if rules.ShouldDrop(noiseReason, rawMsg) {
+	if rules.ShouldDropContext(evalCtx) {
 		return nil, false
 	}
 	return scrubbed, true

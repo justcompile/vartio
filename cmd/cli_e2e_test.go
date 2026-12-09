@@ -61,8 +61,14 @@ func TestAnalyzeBinaryE2E(t *testing.T) {
 		t.Fatalf("read exported policy: %v", err)
 	}
 	policyStr := string(policyRaw)
-	if !strings.Contains(policyStr, "action: drop") || !strings.Contains(policyStr, "type: iban") {
+	if !strings.Contains(policyStr, "action: drop") || !strings.Contains(policyStr, "unless:") || !strings.Contains(policyStr, "type: iban") {
 		t.Fatalf("unexpected exported policy YAML:\n%s", policyStr)
+	}
+
+	// Verify `vartio validate --policy` compiles exported `unless:` expressions cleanly
+	valCmd := exec.Command(binPath, "validate", "--policy", policyPath)
+	if valOut, err := valCmd.CombinedOutput(); err != nil {
+		t.Fatalf("vartio validate failed on exported policy: %v\n%s", err, string(valOut))
 	}
 
 	// Also verify streaming from stdin (`--file -`)
