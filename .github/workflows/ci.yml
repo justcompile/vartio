@@ -26,6 +26,11 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Install Script Tests
+        run: |
+          shellcheck install.sh install_test.sh
+          sh install_test.sh
+
       - name: Unit & Integration Tests (race)
         run: go test -v -race ./pkg/...
 
