@@ -18,8 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
 	_ "google.golang.org/grpc/encoding/gzip" // Enable transparent gzip decompression on OTLP/gRPC
 	"google.golang.org/protobuf/proto"
@@ -292,10 +294,8 @@ func extractOTLPLogEvents(req *collectorlogspb.ExportLogsServiceRequest) []map[s
 				if lr.GetTimeUnixNano() > 0 {
 					ev["timestamp"] = time.Unix(0, int64(lr.GetTimeUnixNano())).UTC().Format(time.RFC3339Nano)
 				}
-				if sev := lr.GetSeverityText(); sev != "" {
-					ev["level"] = sev
-				} else if lr.GetSeverityNumber() != 0 {
-					ev["level"] = lr.GetSeverityNumber().String()
+				if level := engine.OTLPLevel(lr.GetSeverityText(), int32(lr.GetSeverityNumber())); level != "" {
+					ev["level"] = level
 				}
 				if msg, ok := anyValueToGo(lr.GetBody()); ok {
 					ev["message"] = msg
@@ -353,13 +353,31 @@ type otlpLogsRequest struct {
 		} `json:"resource"`
 		ScopeLogs []struct {
 			LogRecords []struct {
-				TimeUnixNano string     `json:"timeUnixNano"`
-				SeverityText string     `json:"severityText"`
-				Body         otlpValue  `json:"body"`
-				Attributes   []otlpAttr `json:"attributes"`
+				TimeUnixNano   string       `json:"timeUnixNano"`
+				SeverityNumber otlpSeverity `json:"severityNumber"`
+				SeverityText   string       `json:"severityText"`
+				Body           otlpValue    `json:"body"`
+				Attributes     []otlpAttr   `json:"attributes"`
 			} `json:"logRecords"`
 		} `json:"scopeLogs"`
 	} `json:"resourceLogs"`
+}
+
+// otlpSeverity accepts both encodings protobuf JSON allows for enums: the number or the enum name.
+type otlpSeverity int32
+
+func (s *otlpSeverity) UnmarshalJSON(b []byte) error {
+	var name string
+	if err := json.Unmarshal(b, &name); err == nil {
+		*s = otlpSeverity(logspb.SeverityNumber_value[name])
+		return nil
+	}
+	var n int32
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*s = otlpSeverity(n)
+	return nil
 }
 
 type otlpAttr struct {
@@ -421,8 +439,8 @@ func parseTapPayload(body []byte) ([]map[string]any, error) {
 					if service != "" {
 						ev["service"] = service
 					}
-					if lr.SeverityText != "" {
-						ev["level"] = lr.SeverityText
+					if level := engine.OTLPLevel(lr.SeverityText, int32(lr.SeverityNumber)); level != "" {
+						ev["level"] = level
 					}
 					if msg, ok := lr.Body.toAny(); ok {
 						ev["message"] = msg

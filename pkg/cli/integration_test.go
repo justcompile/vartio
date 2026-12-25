@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -52,6 +54,7 @@ func TestTapLifecycleIntegration(t *testing.T) {
 			Duration:         10 * time.Second,
 			RatePerGB:        2.50,
 			ExportConfigPath: policyPath,
+			FailOnPII:        true,
 		})
 	}()
 
@@ -147,8 +150,9 @@ func TestTapLifecycleIntegration(t *testing.T) {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("Tap returned error: %v", err)
+		// One finding from the HTTP batch and one from the gRPC batch.
+		if !errors.Is(err, ErrPIIDetected) || !strings.Contains(err.Error(), "2 finding group(s)") {
+			t.Fatalf("expected Tap to report 2 PII finding groups, got: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Tap did not shut down within 5s")
@@ -162,8 +166,8 @@ func TestTapLifecycleIntegration(t *testing.T) {
 	if err := yaml.Unmarshal(rawPolicy, &policy); err != nil {
 		t.Fatalf("unmarshal policy: %v", err)
 	}
-	if len(policy.DropPatterns) != 1 || len(policy.PIIRules) != 2 {
-		t.Fatalf("unexpected exported tap policy (want 1 drop + 2 PII rules): %+v", policy)
+	if len(policy.DropPatterns) != 1 || len(policy.PIIRules) != len(engine.AllPIITypes()) {
+		t.Fatalf("unexpected exported tap policy (want 1 drop rule + a PII rule per type): %+v", policy)
 	}
 }
 
@@ -239,9 +243,10 @@ users:
 		Duration:         2 * time.Second,
 		RatePerGB:        2.50,
 		ExportConfigPath: policyPath,
+		FailOnPII:        true,
 	})
-	if err != nil {
-		t.Fatalf("K8s returned error: %v", err)
+	if !errors.Is(err, ErrPIIDetected) || !strings.Contains(err.Error(), "2 finding group(s)") {
+		t.Fatalf("expected K8s to report 2 PII finding groups, got: %v", err)
 	}
 
 	rawPolicy, err := os.ReadFile(policyPath)

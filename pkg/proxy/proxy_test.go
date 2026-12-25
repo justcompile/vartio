@@ -307,3 +307,36 @@ func TestProxyEndToEndOTLPAndNDJSON(t *testing.T) {
 		t.Fatal("proxy did not shut down within 5s")
 	}
 }
+
+func TestErrorBySeverityNumberIsNeverDropped(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := func(text string, num logspb.SeverityNumber) *collectorlogspb.ExportLogsServiceRequest {
+		return &collectorlogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{
+			ScopeLogs: []*logspb.ScopeLogs{{LogRecords: []*logspb.LogRecord{{
+				SeverityText:   text,
+				SeverityNumber: num,
+				Body: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{
+					StringValue: "probe /healthz failed: connection refused",
+				}},
+			}}}},
+		}}}
+	}
+	for _, c := range []struct {
+		text string
+		num  logspb.SeverityNumber
+		kept int
+	}{
+		{"", logspb.SeverityNumber_SEVERITY_NUMBER_ERROR, 1},
+		{"", logspb.SeverityNumber_SEVERITY_NUMBER_FATAL4, 1},
+		{"SEVERE", logspb.SeverityNumber_SEVERITY_NUMBER_ERROR2, 1},
+		{"", logspb.SeverityNumber_SEVERITY_NUMBER_INFO, 0},
+		{"", logspb.SeverityNumber_SEVERITY_NUMBER_DEBUG, 0},
+	} {
+		if kept, _ := ProcessOTLPRequest(record(c.text, c.num), rules, NewMetrics()); kept != c.kept {
+			t.Errorf("text=%q number=%s: kept=%d, want %d", c.text, c.num, kept, c.kept)
+		}
+	}
+}

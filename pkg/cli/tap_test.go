@@ -3,16 +3,19 @@ package cli
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -165,5 +168,33 @@ func TestTapHandlerOTLPProtobufAndGzip(t *testing.T) {
 	}
 	if len(report.Findings) != 2 {
 		t.Fatalf("expected 2 findings (ytunnus, email), got %d (%+v)", len(report.Findings), report.Findings)
+	}
+}
+
+func TestTapUsesSeverityNumberWhenTextIsMissing(t *testing.T) {
+	const tmpl = `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":%s,"body":{"stringValue":"probe /healthz failed"}}]}]}]}`
+	for num, want := range map[string]string{
+		`17`:                      "ERROR",
+		`"SEVERITY_NUMBER_ERROR"`: "ERROR",
+		`5`:                       "DEBUG",
+	} {
+		body := []byte(fmt.Sprintf(tmpl, num))
+		jsonEvents, err := parseTapPayload(body)
+		if err != nil {
+			t.Fatalf("parseTapPayload(%s): %v", num, err)
+		}
+		var req collectorlogspb.ExportLogsServiceRequest
+		if err := protojson.Unmarshal(body, &req); err != nil {
+			t.Fatal(err)
+		}
+		for path, events := range map[string][]map[string]any{"json": jsonEvents, "protobuf": extractOTLPLogEvents(&req)} {
+			if len(events) != 1 || events[0]["level"] != want {
+				t.Errorf("%s severityNumber=%s: got %v, want level %s", path, num, events, want)
+				continue
+			}
+			if keep := engine.AuditLogEvent(events[0]).Keep; keep != (want == "ERROR") {
+				t.Errorf("%s severityNumber=%s: keep=%v", path, num, keep)
+			}
+		}
 	}
 }
