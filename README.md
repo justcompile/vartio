@@ -25,7 +25,9 @@
 curl -fsSL https://raw.githubusercontent.com/justcompile/vartio/main/install.sh | sh
 ```
 
-The script checks the download against the release's published SHA-256 checksums and stops if they don't match. Set `VERSION` to install a specific release, or `INSTALL_DIR` to change the location (default `/usr/local/bin`).
+The script checks the download against the release's published SHA-256 checksums and stops if they don't match. Set `VERSION` to install a specific release, or `INSTALL_DIR` to change the location (default `/usr/local/bin`). Pre-releases such as `v1.0.0-rc` are only installed when named in `VERSION`.
+
+Run `vartio --version` to see which version you have.
 
 ### Build from Source
 

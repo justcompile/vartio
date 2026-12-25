@@ -19,6 +19,9 @@ coverage.xml
 *.coverprofile
 profile.cov
 
+# GoReleaser output (untracked files also mark release binaries as "+dirty")
+/dist/
+
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
