@@ -27,7 +27,7 @@ func DefaultGatewayPolicy() GatewayPolicy {
 	return engine.DefaultPolicy()
 }
 
-// ExportGatewayConfig writes a YAML policy file based on the audit findings.
+// ExportGatewayConfig writes a YAML policy file with drop rules from the audit findings and PII rules for all supported types.
 func ExportGatewayConfig(path string, report AuditReport) error {
 	policy := GatewayPolicy{
 		Version: "1",
@@ -58,26 +58,9 @@ func ExportGatewayConfig(path string, report AuditReport) error {
 		})
 	}
 
-	servicesByType := make(map[PIIType][]string)
-	var typeOrder []PIIType
-	for _, f := range report.Findings {
-		if _, exists := servicesByType[f.Type]; !exists {
-			typeOrder = append(typeOrder, f.Type)
-		}
-		servicesByType[f.Type] = append(servicesByType[f.Type], f.Service)
-	}
-
-	for _, t := range typeOrder {
-		action := "hash"
-		if engine.IsHighSeverityPII(t) {
-			action = "redact"
-		}
-		policy.PIIRules = append(policy.PIIRules, PIIRedactRule{
-			Type:     t,
-			Action:   action,
-			Services: servicesByType[t],
-		})
-	}
+	// Cover every supported PII type for all services, not just what the sample contained: a finite sample
+	// can't show that a type or service is safe, and anything without a rule passes through unmasked.
+	policy.PIIRules = engine.DefaultPolicy().PIIRules
 
 	return engine.SavePolicy(path, policy)
 }

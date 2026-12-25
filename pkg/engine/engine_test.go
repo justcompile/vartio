@@ -3,6 +3,7 @@ package engine
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -228,4 +229,29 @@ func BenchmarkInspectLogEventPII(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		InspectLogEvent(ev)
 	}
+}
+
+// Run with -race: the proxy scrubs from many goroutines through one shared matcher.
+func TestScrubbingIsSafeForConcurrentUse(t *testing.T) {
+	const msg = "user anna@nordic.fi paid FI2112345600000785"
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 2000; i++ {
+				_, _, counts := ScrubText(msg, nil)
+				if counts[PIIEmail] != 1 || counts[PIIIBAN] != 1 {
+					t.Errorf("ScrubText missed PII under concurrency: %v", counts)
+					return
+				}
+				out, _, _ := ScrubText(msg, func(PIIType) string { return "redact" })
+				if out != "user [REDACTED_EMAIL] paid [REDACTED_IBAN]" {
+					t.Errorf("ScrubText leaked PII under concurrency: %q", out)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

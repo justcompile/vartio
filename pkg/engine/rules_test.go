@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -214,5 +216,71 @@ func BenchmarkRuleEngineWithUnlessExpr(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		rules.ShouldDropContext(ctx)
+	}
+}
+
+func TestPolicyTyposAreRejected(t *testing.T) {
+	cases := map[string]string{
+		"misspelled unless":  "drop_patterns:\n  - class: health_check\n    action: drop\n    unles: 'status_code >= 400'\n",
+		"misspelled section": "pii_rule:\n  - type: email\n    action: hash\n",
+		"unknown class":      "drop_patterns:\n  - class: healthcheck\n    action: drop\n",
+		"unknown PII type":   "pii_rules:\n  - type: emial\n    action: redact\n",
+		"missing PII action": "pii_rules:\n  - type: email\n",
+		"empty file":         "",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pol, err := LoadPolicy(path)
+			if err == nil {
+				_, err = CompileRuleEngine(pol)
+			}
+			if err == nil {
+				t.Fatalf("expected policy to be rejected:\n%s", body)
+			}
+		})
+	}
+}
+
+func TestDefaultPolicySurvivesStrictRoundtrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := SavePolicy(path, DefaultPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := LoadPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CompileRuleEngine(pol); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOTLPLevel(t *testing.T) {
+	cases := []struct {
+		text   string
+		number int32
+		want   string
+	}{
+		{"", 0, ""},
+		{"", 1, "TRACE"},
+		{"", 8, "DEBUG"},
+		{"", 9, "INFO"},
+		{"", 16, "WARN"},
+		{"", 17, "ERROR"},
+		{"", 24, "FATAL"},
+		{" error ", 0, "ERROR"},
+		{"notice", 10, "NOTICE"},
+		{"SEVERE", 18, "ERROR"},
+		{"info", 17, "ERROR"},
+		{"CRITICAL", 21, "CRITICAL"},
+	}
+	for _, c := range cases {
+		if got := OTLPLevel(c.text, c.number); got != c.want {
+			t.Errorf("OTLPLevel(%q, %d) = %q, want %q", c.text, c.number, got, c.want)
+		}
 	}
 }

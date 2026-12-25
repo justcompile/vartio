@@ -105,11 +105,8 @@ func processOTLPLogRecord(
 }
 
 func buildOTLPEvalContext(lr *logspb.LogRecord, service, env string) engine.EvalContext {
-	sevText := strings.ToUpper(strings.TrimSpace(lr.GetSeverityText()))
 	sevNum := lr.GetSeverityNumber()
-	if sevText == "" && sevNum != 0 {
-		sevText = sevNum.String()
-	}
+	sevText := engine.OTLPLevel(lr.GetSeverityText(), int32(sevNum))
 
 	noiseClass := ""
 	if sevText == "DEBUG" || sevText == "TRACE" ||

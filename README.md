@@ -6,7 +6,7 @@
 
 - **Log bloat & cost savings:** Identifies repetitive health checks (`/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
 - **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
-- **Exportable policy & inline edge gateway:** Generates a ready-to-use YAML policy (`--export-config`) from detected drop patterns and PII rules, and enforces it in flight with `vartio proxy` (OTLP/HTTP, OTLP/gRPC, JSON/NDJSON, and Prometheus `/metrics`).
+- **Exportable policy & inline edge gateway:** Generates a ready-to-use YAML policy (`--export-config`) with drop rules from detected noise and PII rules for every supported type, and enforces it in flight with `vartio proxy` (OTLP/HTTP, OTLP/gRPC, JSON/NDJSON, and Prometheus `/metrics`).
 
 ---
 
@@ -151,7 +151,11 @@ Flags:
 
 ### 5. Policy Rules, Exceptions (`when` / `unless`), and Trace-Aware Sampling
 
-Policies exported by `--export-config` automatically include safety exceptions so failing probes (`4xx`/`5xx`), high-latency spikes, and error logs are **never** silently dropped. You can author rich boolean rules using `when` and `unless` expressions (validated at startup or via `vartio validate -p vartio-policy.yaml`):
+Policies exported by `--export-config` automatically include safety exceptions so failing probes (`4xx`/`5xx`), high-latency spikes, and error logs are **never** silently dropped.
+
+They also mask every supported PII type for all services, including those not seen in the sample. To exempt a service, add an `action: allow` rule with `services: [...]` above the matching rule.
+
+You can author rich boolean rules using `when` and `unless` expressions. Policies are validated at startup or via `vartio validate -p vartio-policy.yaml`; unknown fields, classes, and PII types are rejected, so a typo can't silently disable a rule:
 
 ```yaml
 version: "1"

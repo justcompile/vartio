@@ -112,6 +112,7 @@ var (
 		[]byte("A"), []byte("B"), []byte("C"), []byte("D"), []byte("E"), []byte("F"),
 		[]byte("Y"), []byte("X"), []byte("W"), []byte("V"), []byte("U"),
 	}
+	// Shared across goroutines: always use MatchThreadSafe, as Match mutates the matcher and can miss PII when raced.
 	acMatcher = ahocorasick.NewMatcher(acDict)
 
 	// Compiled regexes (only invoked when Aho-Corasick or digit-count triggers hit)
@@ -523,7 +524,7 @@ func applyPIIReplacement(val []byte, piiType PIIType, redactedLabel string, acti
 func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType) string) string {
 	digits := countDigitsString(s)
 	raw := []byte(s)
-	hits := acMatcher.Match(raw)
+	hits := acMatcher.MatchThreadSafe(raw)
 
 	if len(hits) == 0 {
 		if digits >= 11 {
@@ -851,7 +852,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 	digits := countDigitsString(s)
 
 	raw := []byte(s)
-	hits := acMatcher.Match(raw)
+	hits := acMatcher.MatchThreadSafe(raw)
 	if len(hits) == 0 {
 		if digits >= 11 {
 			raw = scanPureDigitPII(raw, digits, res)

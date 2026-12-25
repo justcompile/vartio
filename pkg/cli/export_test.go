@@ -43,8 +43,18 @@ func TestExportGatewayConfig(t *testing.T) {
 	if len(parsed.DropPatterns) != 1 || parsed.DropPatterns[0].Action != "drop" {
 		t.Fatalf("unexpected drop patterns: %+v", parsed.DropPatterns)
 	}
-	if len(parsed.PIIRules) != 2 {
-		t.Fatalf("expected 2 PII rules, got %+v", parsed.PIIRules)
+	if len(parsed.PIIRules) != len(engine.AllPIITypes()) {
+		t.Fatalf("expected a PII rule for every supported type, got %+v", parsed.PIIRules)
+	}
+	rules, err := engine.CompileRuleEngine(parsed)
+	if err != nil {
+		t.Fatalf("compile exported policy: %v", err)
+	}
+	// Neither this service nor most of these types appeared in the sample.
+	for _, piiType := range engine.AllPIITypes() {
+		if got := rules.ActionForPII("unseen-service", piiType); got != "redact" && got != "hash" {
+			t.Errorf("exported policy leaves %s unmasked for an unseen service (action %q)", piiType, got)
+		}
 	}
 	if !strings.Contains(string(raw), "action: redact") || !strings.Contains(string(raw), "action: hash") {
 		t.Fatalf("expected redact and hash actions in YAML:\n%s", string(raw))

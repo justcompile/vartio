@@ -1,11 +1,15 @@
 package engine
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -61,14 +65,20 @@ type PIIRedactRule struct {
 	Unless   string   `yaml:"unless,omitempty"`
 }
 
-// LoadPolicy reads and unmarshals a YAML Policy file from disk.
+// LoadPolicy reads and unmarshals a YAML Policy file from disk. Unknown fields and empty files are rejected,
+// since a misspelled key (e.g. "unles") would otherwise silently disable a safety exception or PII rule.
 func LoadPolicy(path string) (Policy, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return Policy{}, fmt.Errorf("read policy file %q: %w", path, err)
 	}
 	var p Policy
-	if err := yaml.Unmarshal(raw, &p); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&p); err != nil {
+		if errors.Is(err, io.EOF) {
+			return Policy{}, fmt.Errorf("policy file %q is empty", path)
+		}
 		return Policy{}, fmt.Errorf("parse policy YAML %q: %w", path, err)
 	}
 	return p, nil
@@ -145,6 +155,16 @@ type compiledPIIRule struct {
 	unlessProg *vm.Program
 }
 
+// knownDropClasses lists the values accepted in a drop rule's class field ("" means unset).
+var knownDropClasses = map[string]bool{
+	"":                  true,
+	"health_check":      true,
+	"debug_log":         true,
+	"oversized_payload": true,
+	"noise":             true,
+	"high_volume":       true,
+}
+
 // RuleEngine evaluates compiled drop, keep, sampling, and PII scrubbing rules from a Policy.
 type RuleEngine struct {
 	dropRules []compiledDropRule
@@ -175,11 +195,16 @@ func CompileRuleEngine(policy Policy) (*RuleEngine, error) {
 			return nil, fmt.Errorf("drop_patterns[%d]: unsupported action %q (expected 'drop', 'sample', or 'keep')", i, r.Action)
 		}
 
+		class := strings.ToLower(strings.TrimSpace(r.Class))
+		if !knownDropClasses[class] {
+			return nil, fmt.Errorf("drop_patterns[%d]: unknown class %q (expected 'health_check', 'debug_log', 'oversized_payload', 'noise', or 'high_volume')", i, r.Class)
+		}
+
 		cr := compiledDropRule{
 			name:        r.Name,
 			action:      action,
 			sampleRate:  r.SampleRate,
-			class:       strings.ToLower(strings.TrimSpace(r.Class)),
+			class:       class,
 			rawTemplate: strings.TrimSpace(r.Template),
 		}
 		if cr.rawTemplate != "" && (strings.Contains(cr.rawTemplate, "<*>") || strings.HasSuffix(cr.rawTemplate, "...")) {
@@ -205,9 +230,12 @@ func CompileRuleEngine(policy Policy) (*RuleEngine, error) {
 	}
 
 	for i, r := range policy.PIIRules {
+		if !slices.Contains(AllPIITypes(), r.Type) {
+			return nil, fmt.Errorf("pii_rules[%d]: unknown type %q (supported: %v)", i, r.Type, AllPIITypes())
+		}
 		action := strings.ToLower(strings.TrimSpace(r.Action))
 		switch action {
-		case "redact", "hash", "allow", "none", "":
+		case "redact", "hash", "allow", "none":
 		default:
 			return nil, fmt.Errorf("pii_rules[%d]: unsupported action %q (expected 'redact', 'hash', or 'allow')", i, r.Action)
 		}
@@ -434,6 +462,35 @@ func (e *RuleEngine) ActionForPIIContext(ctx EvalContext, piiType PIIType) strin
 		return r.action
 	}
 	return ""
+}
+
+// OTLPLevel resolves the level of an OTLP record from its severity text and number. Text wins, except that
+// a number in the ERROR or FATAL range is never masked by missing, custom, or lower-severity text, so the
+// error exceptions in drop rules always apply.
+func OTLPLevel(text string, number int32) string {
+	level := strings.ToUpper(strings.TrimSpace(text))
+	switch level {
+	case "ERROR", "FATAL", "CRITICAL":
+		return level
+	}
+	switch {
+	case number >= 21 && number <= 24:
+		return "FATAL"
+	case number >= 17 && number <= 20:
+		return "ERROR"
+	case level != "":
+		return level
+	case number >= 13 && number <= 16:
+		return "WARN"
+	case number >= 9 && number <= 12:
+		return "INFO"
+	case number >= 5 && number <= 8:
+		return "DEBUG"
+	case number >= 1 && number <= 4:
+		return "TRACE"
+	default:
+		return ""
+	}
 }
 
 // BuildEvalContext extracts standard typed fields (service, level, status_code, latency_ms, error, env, trace_id)
