@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -14,8 +15,9 @@ var (
 	cfgFile string
 
 	rootCmd = &cobra.Command{
-		Use:   "vartio",
-		Short: "Local-only telemetry log auditor for cost savings and EU/Nordic PII detection",
+		Use:     "vartio",
+		Short:   "Local-only telemetry log auditor for cost savings and EU/Nordic PII detection",
+		Version: buildVersion(),
 		// PersistentPreRunE is called after flags are parsed but before the
 		// command's RunE function is called.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -23,6 +25,15 @@ var (
 		},
 	}
 )
+
+// buildVersion returns the version Go stamps into the binary from the git tag (or from the module version for
+// `go install`), so releases need no extra linker flags.
+func buildVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "unknown"
+}
 
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {

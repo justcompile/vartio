@@ -25,6 +25,10 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+release:
+  # Tags like v1.0.0-rc become pre-releases, which install.sh doesn't pick by default.
+  prerelease: auto
+
 changelog:
   sort: asc
   filters:
