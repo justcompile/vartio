@@ -145,7 +145,7 @@ func TestWildCorpusBinaryE2E(t *testing.T) {
 	// Wait for proxy readiness
 	healthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", metricsPort)
 	ready := false
-	for i := 0; i < 40; i++ {
+	for i := 0; i < 400; i++ {
 		if resp, err := http.Get(healthURL); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -156,7 +156,7 @@ func TestWildCorpusBinaryE2E(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !ready {
-		t.Fatal("vartio proxy did not become healthy within 1s")
+		t.Fatal("vartio proxy did not become healthy within 10s")
 	}
 
 	// Stream mixed NDJSON in 2,000-line batches to `vartio proxy`

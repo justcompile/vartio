@@ -3,11 +3,9 @@ package cli
 import (
 	"bufio"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -19,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/justcompile/vartio/pkg/engine"
+	"github.com/justcompile/vartio/pkg/ingest"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	"google.golang.org/grpc"
@@ -118,7 +117,7 @@ func Tap(ctx context.Context, opts TapOptions) error {
 			_ = httpLn.Close()
 			return fmt.Errorf("listen gRPC on %s: %w", grpcAddr, err)
 		}
-		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(10 << 20))
+		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(ingest.MaxBodyBytes))
 		collectorlogspb.RegisterLogsServiceServer(grpcSrv, &otlpGRPCLogsServer{
 			mu:  &mu,
 			agg: agg,
@@ -183,16 +182,15 @@ func Tap(ctx context.Context, opts TapOptions) error {
 
 func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 	mux := http.NewServeMux()
-	ingest := func(w http.ResponseWriter, r *http.Request) {
+	handle := func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		defer r.Body.Close()
 
-		body, err := readTapBody(r)
+		body, err := ingest.ReadBody(w, r)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, err.Error(), ingest.StatusCode(err))
 			return
 		}
 
@@ -231,27 +229,9 @@ func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 		_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
 	}
 
-	mux.HandleFunc("/v1/logs", ingest)
-	mux.HandleFunc("/", ingest)
+	mux.HandleFunc("/v1/logs", handle)
+	mux.HandleFunc("/", handle)
 	return mux
-}
-
-func readTapBody(r *http.Request) ([]byte, error) {
-	const maxBodyBytes = 10 << 20 // 10 MiB
-	var reader io.Reader = io.LimitReader(r.Body, maxBodyBytes)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("invalid gzip body: %w", err)
-		}
-		defer gz.Close()
-		reader = io.LimitReader(gz, maxBodyBytes)
-	}
-	body, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read body: %w", err)
-	}
-	return body, nil
 }
 
 func isProtobufContentType(ct string) bool {
@@ -380,6 +360,7 @@ func parseTapPayload(body []byte) ([]map[string]any, error) {
 	// 3. Fallback: single JSON object or NDJSON
 	var lines []map[string]any
 	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+	scanner.Buffer(make([]byte, 64*1024), ingest.MaxBodyBytes+1)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {

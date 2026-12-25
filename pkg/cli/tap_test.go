@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -214,6 +215,19 @@ func TestTapSeesNestedNumericAndScopePII(t *testing.T) {
 	for _, want := range []engine.PIIType{engine.PIIEmail, engine.PIICreditCard, engine.PIIIBAN} {
 		if counts[want] != 1 {
 			t.Errorf("%s: found %d, want 1 (all: %v)", want, counts[want], counts)
+		}
+	}
+}
+
+func TestTapAcceptsLongLinesAndRefusesOversizedBodies(t *testing.T) {
+	var mu sync.Mutex
+	handler := newTapHandler(&mu, NewAuditAggregator(AuditOptions{}))
+	for size, want := range map[int]int{100 << 10: http.StatusOK, 11 << 20: http.StatusRequestEntityTooLarge} {
+		body := append([]byte(`{"message":"`), bytes.Repeat([]byte("a"), size)...)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(append(body, `"}`...))))
+		if rec.Code != want {
+			t.Errorf("%d byte line: status %d, want %d (%s)", size, rec.Code, want, strings.TrimSpace(rec.Body.String()))
 		}
 	}
 }

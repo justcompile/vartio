@@ -120,7 +120,7 @@ jobs:
             "Proxifier/Proxifier_2k.log" \
             "Zookeeper/Zookeeper_2k.log"; do
             fname="$(basename "$ds")"
-            curl -fsSL "${BASE_URL}/${ds}" -o "/tmp/loghub/${fname}"
+            curl -fsSL --retry 5 --retry-all-errors "${BASE_URL}/${ds}" -o "/tmp/loghub/${fname}"
           done
           wc -l /tmp/loghub/*.log
           VARTIO_WILD_LOG_DIR=/tmp/loghub go test -v -run TestWildCorpusBinaryE2E ./cmd

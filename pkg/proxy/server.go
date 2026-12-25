@@ -2,11 +2,9 @@ package proxy
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,9 +14,12 @@ import (
 	"time"
 
 	"github.com/justcompile/vartio/pkg/engine"
+	"github.com/justcompile/vartio/pkg/ingest"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	_ "google.golang.org/grpc/encoding/gzip" // Enable transparent gzip on OTLP/gRPC
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,32 +52,17 @@ type grpcProxyService struct {
 func (g *grpcProxyService) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
 	rawIn := proto.Size(req)
 	kept, dropped := ProcessOTLPRequest(req, g.srv.rules, g.srv.metrics)
-	total := int64(kept + dropped)
-
-	g.srv.metrics.EventsReceived.Add(total)
-	g.srv.metrics.EventsForwarded.Add(int64(kept))
-	g.srv.metrics.EventsDropped.Add(int64(dropped))
 	g.srv.metrics.BytesReceived.Add(int64(rawIn))
 
-	if kept == 0 {
-		g.srv.metrics.BytesSaved.Add(int64(rawIn))
-		return &collectorlogspb.ExportLogsServiceResponse{}, nil
-	}
-
-	outBytes, err := proto.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("marshal scrubbed OTLP request: %w", err)
-	}
-	saved := int64(rawIn) - int64(len(outBytes))
-	if saved > 0 {
-		g.srv.metrics.BytesSaved.Add(saved)
-	}
-	g.srv.metrics.BytesForwarded.Add(int64(len(outBytes)))
-
-	if !g.srv.opts.DryRun {
-		if err := g.srv.forwardHTTP(ctx, outBytes, "application/x-protobuf"); err != nil {
-			return nil, err
+	b := batch{received: rawIn, contentType: "application/x-protobuf", kept: kept, dropped: dropped}
+	if kept > 0 {
+		var err error
+		if b.payload, err = proto.Marshal(req); err != nil {
+			return nil, status.Errorf(codes.Internal, "marshal scrubbed OTLP request: %v", err)
 		}
+	}
+	if err := g.srv.deliver(ctx, b); err != nil {
+		return nil, grpcError(ctx, err)
 	}
 	return &collectorlogspb.ExportLogsServiceResponse{}, nil
 }
@@ -158,7 +144,7 @@ func (s *Server) Run(ctx context.Context) error {
 			_ = httpLn.Close()
 			return fmt.Errorf("listen gRPC on %s: %w", addr, err)
 		}
-		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(10 << 20))
+		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(ingest.MaxBodyBytes))
 		collectorlogspb.RegisterLogsServiceServer(grpcSrv, &grpcProxyService{srv: s})
 		go func() {
 			if err := grpcSrv.Serve(grpcLn); err != nil {
@@ -242,8 +228,8 @@ func (s *Server) printShutdownSummary() {
 	if rxB > 0 {
 		pct = (float64(savedB) / float64(rxB)) * 100
 	}
-	fmt.Fprintf(os.Stderr, "\nvartio proxy stopped: received=%d forwarded=%d dropped=%d bytes_saved=%d (%.1f%%) pii_scrubbed=%d\n",
-		rxEv, fwdEv, dropEv, savedB, pct, s.metrics.TotalPIIScrubbed())
+	fmt.Fprintf(os.Stderr, "\nvartio proxy stopped: received=%d forwarded=%d dropped=%d failed=%d bytes_saved=%d (%.1f%%) pii_scrubbed=%d\n",
+		rxEv, fwdEv, dropEv, s.metrics.EventsFailed.Load(), savedB, pct, s.metrics.TotalPIIScrubbed())
 }
 
 func (s *Server) newMetricsMux() http.Handler {
@@ -275,202 +261,75 @@ func (s *Server) handleIngestHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	defer r.Body.Close()
+	body, err := ingest.ReadBody(w, r)
+	if err != nil {
+		http.Error(w, err.Error(), ingest.StatusCode(err))
+		return
+	}
+	s.metrics.BytesReceived.Add(int64(len(body)))
 
-	body, err := readBoundedBody(r)
+	b, err := s.processBody(body, r.Header.Get("Content-Type"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := s.deliver(r.Context(), b); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
 
-	rawIn := int64(len(body))
-	s.metrics.BytesReceived.Add(rawIn)
-
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	isProto := strings.Contains(ct, "application/x-protobuf") || strings.Contains(ct, "application/protobuf")
-
-	if isProto {
-		var req collectorlogspb.ExportLogsServiceRequest
-		if err := proto.Unmarshal(body, &req); err != nil {
-			http.Error(w, "invalid OTLP protobuf: "+err.Error(), http.StatusBadRequest)
-			return
-		}
-		kept, dropped := ProcessOTLPRequest(&req, s.rules, s.metrics)
-		s.metrics.EventsReceived.Add(int64(kept + dropped))
-		s.metrics.EventsForwarded.Add(int64(kept))
-		s.metrics.EventsDropped.Add(int64(dropped))
-
-		if kept > 0 {
-			outBytes, err := proto.Marshal(&req)
-			if err != nil {
-				http.Error(w, "marshal OTLP protobuf: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			if saved := rawIn - int64(len(outBytes)); saved > 0 {
-				s.metrics.BytesSaved.Add(saved)
-			}
-			s.metrics.BytesForwarded.Add(int64(len(outBytes)))
-			if !s.opts.DryRun {
-				if err := s.forwardHTTP(r.Context(), outBytes, "application/x-protobuf"); err != nil {
-					http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
-					return
-				}
-			}
-		} else {
-			s.metrics.BytesSaved.Add(rawIn)
-		}
-
+	if isProtobuf(r.Header.Get("Content-Type")) {
 		respBytes, _ := proto.Marshal(&collectorlogspb.ExportLogsServiceResponse{})
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(respBytes)
 		return
 	}
-
-	// Check if JSON body is an OTLP/HTTP JSON ExportLogsServiceRequest
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '{' && bytes.Contains(trimmed, []byte(`"resourceLogs"`)) {
-		var req collectorlogspb.ExportLogsServiceRequest
-		unmarshalOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
-		if err := unmarshalOpts.Unmarshal(trimmed, &req); err == nil && len(req.GetResourceLogs()) > 0 {
-			kept, dropped := ProcessOTLPRequest(&req, s.rules, s.metrics)
-			s.metrics.EventsReceived.Add(int64(kept + dropped))
-			s.metrics.EventsForwarded.Add(int64(kept))
-			s.metrics.EventsDropped.Add(int64(dropped))
-
-			if kept > 0 {
-				outBytes, err := protojson.Marshal(&req)
-				if err != nil {
-					http.Error(w, "marshal OTLP JSON: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-				if saved := rawIn - int64(len(outBytes)); saved > 0 {
-					s.metrics.BytesSaved.Add(saved)
-				}
-				s.metrics.BytesForwarded.Add(int64(len(outBytes)))
-				if !s.opts.DryRun {
-					if err := s.forwardHTTP(r.Context(), outBytes, "application/json"); err != nil {
-						http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
-						return
-					}
-				}
-			} else {
-				s.metrics.BytesSaved.Add(rawIn)
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
-			return
-		}
-	}
-
-	// Generic JSON array or NDJSON stream
-	outBytes, kept, dropped, err := ProcessJSONBatch(body, s.rules, s.metrics)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	s.metrics.EventsReceived.Add(int64(kept + dropped))
-	s.metrics.EventsForwarded.Add(int64(kept))
-	s.metrics.EventsDropped.Add(int64(dropped))
-
-	if kept > 0 && len(outBytes) > 0 {
-		if saved := rawIn - int64(len(outBytes)); saved > 0 {
-			s.metrics.BytesSaved.Add(saved)
-		}
-		s.metrics.BytesForwarded.Add(int64(len(outBytes)))
-		outCT := "application/x-ndjson"
-		if len(trimmed) > 0 && trimmed[0] == '[' {
-			outCT = "application/json"
-		}
-		if !s.opts.DryRun {
-			if err := s.forwardHTTP(r.Context(), outBytes, outCT); err != nil {
-				http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
-				return
-			}
-		}
-	} else {
-		s.metrics.BytesSaved.Add(rawIn)
-	}
-
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
 }
 
-func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType string) error {
-	sendBody := payload
-	compressed := false
-	if s.opts.GzipUpstream && len(payload) >= 512 {
-		var gzBuf bytes.Buffer
-		gz := gzip.NewWriter(&gzBuf)
-		if _, err := gz.Write(payload); err == nil && gz.Close() == nil {
-			sendBody = gzBuf.Bytes()
-			compressed = true
-		}
-	}
-
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt*150) * time.Millisecond):
-			}
-		}
-
-		s.metrics.UpstreamRequests.Add(1)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.opts.UpstreamURL, bytes.NewReader(sendBody))
-		if err != nil {
-			s.metrics.UpstreamErrors.Add(1)
-			return err
-		}
-		req.Header.Set("Content-Type", contentType)
-		if compressed {
-			req.Header.Set("Content-Encoding", "gzip")
-		}
-		for k, v := range s.opts.Headers {
-			req.Header.Set(k, v)
-		}
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return nil
-		}
-		lastErr = fmt.Errorf("upstream returned HTTP %d", resp.StatusCode)
-		// Retry only transient 429 / 5xx status codes
-		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
-			break
-		}
-	}
-
-	s.metrics.UpstreamErrors.Add(1)
-	return lastErr
+func isProtobuf(contentType string) bool {
+	ct := strings.ToLower(contentType)
+	return strings.Contains(ct, "application/x-protobuf") || strings.Contains(ct, "application/protobuf")
 }
 
-func readBoundedBody(r *http.Request) ([]byte, error) {
-	const maxBytes = 10 << 20 // 10 MiB
-	var reader io.Reader = io.LimitReader(r.Body, maxBytes)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(reader)
-		if err != nil {
-			return nil, fmt.Errorf("invalid gzip body: %w", err)
+// processBody filters and scrubs an OTLP protobuf, OTLP JSON, JSON array, or NDJSON body, keeping its format.
+func (s *Server) processBody(body []byte, contentType string) (batch, error) {
+	b := batch{received: len(body)}
+	var err error
+
+	if isProtobuf(contentType) {
+		var req collectorlogspb.ExportLogsServiceRequest
+		if err := proto.Unmarshal(body, &req); err != nil {
+			return b, fmt.Errorf("invalid OTLP protobuf: %w", err)
 		}
-		defer gz.Close()
-		reader = io.LimitReader(gz, maxBytes)
+		b.contentType = "application/x-protobuf"
+		if b.kept, b.dropped = ProcessOTLPRequest(&req, s.rules, s.metrics); b.kept > 0 {
+			b.payload, err = proto.Marshal(&req)
+		}
+		return b, err
 	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("read request body: %w", err)
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' && bytes.Contains(trimmed, []byte(`"resourceLogs"`)) {
+		var req collectorlogspb.ExportLogsServiceRequest
+		unmarshalOpts := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := unmarshalOpts.Unmarshal(trimmed, &req); err == nil && len(req.GetResourceLogs()) > 0 {
+			b.contentType = "application/json"
+			if b.kept, b.dropped = ProcessOTLPRequest(&req, s.rules, s.metrics); b.kept > 0 {
+				b.payload, err = protojson.Marshal(&req)
+				return b, err
+			}
+			return b, nil
+		}
 	}
-	return data, nil
+
+	b.contentType = "application/x-ndjson"
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		b.contentType = "application/json"
+	}
+	b.payload, b.kept, b.dropped, err = ProcessJSONBatch(body, s.rules, s.metrics)
+	return b, err
 }

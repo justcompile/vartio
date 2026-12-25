@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/justcompile/vartio/pkg/engine"
+	"github.com/justcompile/vartio/pkg/ingest"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -359,7 +360,7 @@ func ProcessJSONBatch(body []byte, rules *engine.RuleEngine, metrics *Metrics) (
 	var outBuf bytes.Buffer
 	enc := json.NewEncoder(&outBuf)
 	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
-	scanner.Buffer(make([]byte, 64*1024), 10<<20)
+	scanner.Buffer(make([]byte, 64*1024), ingest.MaxBodyBytes+1)
 	kept := 0
 	dropped := 0
 
