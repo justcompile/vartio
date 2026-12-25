@@ -284,3 +284,32 @@ func TestOTLPLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyRealProbePathsAreNoise(t *testing.T) {
+	probes := []string{
+		"GET /healthz 200", "GET /healthz", "GET /readyz/etcd 200", "GET /api/livez?verbose 200", `"GET /healthz" 200`,
+		"GET /ready 200", "GET /ready", "GET /ready/ HTTP/1.1", "GET /ready?full=1 200", "path=/ready status=200",
+		"GET http://10.0.0.1:8080/ready 200", "probe svc:8080/ready ok", `"/ready"`, "checked /ready.",
+	}
+	business := []string{
+		"POST /orders/ready-for-pickup 200 order shipped", "GET /orders/ready 200", "GET /ready-for-pickup 200",
+		"GET /ready/123 200", "GET /ready_orders 200", "GET /readyish 200", "GET /ready.html 200",
+		"GET https://shop.fi/orders/ready 200", "GET /healthz-dashboard 200", "GET /livezone 200",
+	}
+	check := func(msg string, wantNoise bool) {
+		t.Helper()
+		if got := AuditLogEvent(map[string]any{"message": msg}).NoiseReason == "health_check"; got != wantNoise {
+			t.Errorf("audit: %q noise=%v, want %v", msg, got, wantNoise)
+		}
+		_, reason, _ := ScrubText(msg, func(PIIType) string { return "redact" })
+		if got := reason == "health_check"; got != wantNoise {
+			t.Errorf("proxy: %q noise=%v, want %v", msg, got, wantNoise)
+		}
+	}
+	for _, msg := range probes {
+		check(msg, true)
+	}
+	for _, msg := range business {
+		check(msg, false)
+	}
+}

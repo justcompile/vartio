@@ -13,6 +13,7 @@ type Metrics struct {
 	EventsReceived   atomic.Int64
 	EventsForwarded  atomic.Int64
 	EventsDropped    atomic.Int64
+	EventsFailed     atomic.Int64
 	BytesReceived    atomic.Int64
 	BytesForwarded   atomic.Int64
 	BytesSaved       atomic.Int64
@@ -69,6 +70,10 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	fmt.Fprintf(w, "# HELP vartio_proxy_events_dropped_total Total noisy log events dropped by policy.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_events_dropped_total counter\n")
 	fmt.Fprintf(w, "vartio_proxy_events_dropped_total %d\n", m.EventsDropped.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_events_failed_total Total log events the upstream did not accept. Clients may resend them.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_events_failed_total counter\n")
+	fmt.Fprintf(w, "vartio_proxy_events_failed_total %d\n", m.EventsFailed.Load())
 
 	fmt.Fprintf(w, "# HELP vartio_proxy_bytes_received_total Raw uncompressed payload bytes received.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_bytes_received_total counter\n")

@@ -127,6 +127,11 @@ var (
 	ibanRegex = regexp.MustCompile(`\b(?:NO\d{2}(?:\s?\d{4}){2}\s?\d{3}|(?:FI|DK)\d{2}(?:\s?\d{4}){3}\s?\d{2}|EE\d{2}(?:\s?\d{4}){4}|DE\d{2}(?:\s?\d{4}){4}\s?\d{2}|SE\d{2}(?:\s?\d{4}){5})\b`)
 	cardRegex = regexp.MustCompile(`\b(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})\b`)
 
+	// Confirms a probe trigger is a whole path segment. "/ready" is also an ordinary word, so it must be the
+	// entire path: "/orders/ready" and "/ready-for-pickup" are business traffic, not probes.
+	probePathRegex = regexp.MustCompile(`/(?:healthz|readyz|livez)(?:[^A-Za-z0-9_-]|$)` +
+		`|(?:^|[\s"'=(\[])(?:[a-z]+://[^\s/]+|[^\s"'=/]*[.:][^\s"'=/]*)?/ready/?(?:[^A-Za-z0-9_/%.-]|\.?(?:\s|$))`)
+
 	// Template normalization regexes
 	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	isoTSRegex  = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
@@ -529,10 +534,14 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 		return s
 	}
 
-	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep bool
+	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
 	for _, id := range hits {
 		switch {
 		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
+			if checkedProbe || !probePathRegex.MatchString(s) {
+				continue
+			}
+			checkedProbe = true
 			res.Keep = false
 			if res.NoiseReason == "" {
 				res.NoiseReason = "health_check"
@@ -866,11 +875,15 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 		return s
 	}
 
-	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep bool
+	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
 
 	for _, id := range hits {
 		switch {
 		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
+			if checkedProbe || !probePathRegex.MatchString(s) {
+				continue
+			}
+			checkedProbe = true
 			res.Keep = false
 			if res.NoiseReason == "" {
 				res.NoiseReason = "health_check"

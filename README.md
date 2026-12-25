@@ -150,6 +150,18 @@ Flags:
 - `--hash-key-file` — File holding the secret key for `action: hash` (or set `VARTIO_HASH_KEY`; see below)
 - `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
 
+#### Delivery and retries
+
+The proxy tries each batch up to three times, then reports the failure to the client. It doesn't queue logs, so clients should have retries enabled (OpenTelemetry SDKs and the Collector do by default).
+
+| Upstream result | OTLP/HTTP client sees | OTLP/gRPC client sees | Client retries? |
+|---|---|---|---|
+| Unreachable, timeout, or `5xx` | `502` (or `503`) | `UNAVAILABLE` | Yes |
+| `429` | `429` with `Retry-After` | `UNAVAILABLE` | Yes |
+| Other `4xx` (e.g. a bad API key) | The same `4xx` | `UNAUTHENTICATED`, `PERMISSION_DENIED`, or `INVALID_ARGUMENT` | No |
+
+Bodies over 10 MiB, as sent or after decompression, are refused with `413` (`RESOURCE_EXHAUSTED` over gRPC). Events the upstream didn't accept are counted in `vartio_proxy_events_failed_total`, not as forwarded, so alert on that metric.
+
 #### Hashed PII and the hash key
 
 `action: hash` replaces a value with a short HMAC-SHA256 token, so the same value always gets the same token and logs can still be correlated. The key must stay secret: IP addresses and national IDs have so few possible values that anyone holding the key can reverse the tokens. Under GDPR, hashed values are still pseudonymised personal data; use `action: redact` where you don't need correlation.
