@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -34,6 +35,9 @@ func ProcessOTLPRequest(req *collectorlogspb.ExportLogsServiceRequest, rules *en
 
 		keptScopes := make([]*logspb.ScopeLogs, 0, len(rl.GetScopeLogs()))
 		for _, sl := range rl.GetScopeLogs() {
+			for _, attr := range sl.GetScope().GetAttributes() {
+				scrubOTLPKeyValue(attr, resActionFn, metrics)
+			}
 			keptRecords := make([]*logspb.LogRecord, 0, len(sl.GetLogRecords()))
 			for _, lr := range sl.GetLogRecords() {
 				if processOTLPLogRecord(lr, service, env, rules, metrics) {
@@ -286,6 +290,24 @@ func scrubOTLPAnyValue(v *commonpb.AnyValue, actionFn func(engine.PIIType) strin
 			}
 		}
 		return firstNoise
+	case *commonpb.AnyValue_IntValue, *commonpb.AnyValue_DoubleValue:
+		if scrubbed, counts, found := engine.ScrubNumber(anyValueToNative(v), actionFn); found {
+			v.Value = &commonpb.AnyValue_StringValue{StringValue: scrubbed}
+			for t, cnt := range counts {
+				metrics.AddPII(t, cnt)
+			}
+		}
+		return ""
+	case *commonpb.AnyValue_BytesValue:
+		if !utf8.Valid(val.BytesValue) {
+			return ""
+		}
+		scrubbed, noiseReason, counts := engine.ScrubText(string(val.BytesValue), actionFn)
+		val.BytesValue = []byte(scrubbed)
+		for t, cnt := range counts {
+			metrics.AddPII(t, cnt)
+		}
+		return noiseReason
 	default:
 		return ""
 	}
@@ -298,7 +320,7 @@ func anyValueAsString(v *commonpb.AnyValue) string {
 	case *commonpb.AnyValue_IntValue:
 		return fmt.Sprintf("%d", val.IntValue)
 	case *commonpb.AnyValue_DoubleValue:
-		return fmt.Sprintf("%v", val.DoubleValue)
+		return engine.ValueText(val.DoubleValue)
 	case *commonpb.AnyValue_BoolValue:
 		return fmt.Sprintf("%t", val.BoolValue)
 	default:
@@ -314,8 +336,8 @@ func ProcessJSONBatch(body []byte, rules *engine.RuleEngine, metrics *Metrics) (
 	}
 
 	if trimmed[0] == '[' {
-		var events []map[string]any
-		if err := json.Unmarshal(trimmed, &events); err != nil {
+		events, err := engine.DecodeEvents(trimmed)
+		if err != nil {
 			return nil, 0, 0, fmt.Errorf("invalid JSON array: %w", err)
 		}
 		keptEvents := make([]map[string]any, 0, len(events))
@@ -346,8 +368,8 @@ func ProcessJSONBatch(body []byte, rules *engine.RuleEngine, metrics *Metrics) (
 		if len(line) == 0 {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal(line, &ev); err != nil {
+		ev, err := engine.DecodeEvent(line)
+		if err != nil {
 			return nil, 0, 0, fmt.Errorf("invalid NDJSON line: %w", err)
 		}
 		if scrubbed, ok := processJSONMapEvent(ev, rules, metrics); ok {
@@ -401,7 +423,7 @@ func scrubJSONMap(fields map[string]any, actionFn func(engine.PIIType) string, m
 			continue
 		}
 
-		strVal := fmt.Sprint(v)
+		strVal := engine.ValueText(v)
 		if piiType, ok := engine.ClassifySensitiveKey(k, strVal); ok {
 			action := actionFn(piiType)
 			switch action {
@@ -455,6 +477,13 @@ func scrubJSONValue(v any, actionFn func(engine.PIIType) string, metrics *Metric
 		}
 		return out, firstNoise
 	default:
-		return v, ""
+		scrubbed, counts, found := engine.ScrubNumber(v, actionFn)
+		if !found {
+			return v, ""
+		}
+		for t, cnt := range counts {
+			metrics.AddPII(t, cnt)
+		}
+		return scrubbed, ""
 	}
 }

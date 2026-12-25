@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -21,6 +23,11 @@ var proxyCmd = &cobra.Command{
 			return err
 		}
 
+		hashKey, err := loadHashKey(viper.GetString("hash-key-file"), os.Getenv("VARTIO_HASH_KEY"))
+		if err != nil {
+			return err
+		}
+
 		opts := proxy.Options{
 			ListenHTTP:      viper.GetString("listen-http"),
 			ListenGRPC:      viper.GetString("listen-grpc"),
@@ -30,6 +37,7 @@ var proxyCmd = &cobra.Command{
 			Headers:         hdrs,
 			GzipUpstream:    viper.GetBool("gzip-upstream"),
 			DryRun:          viper.GetBool("dry-run"),
+			HashKey:         hashKey,
 			UpstreamTimeout: viper.GetDuration("upstream-timeout"),
 		}
 
@@ -51,7 +59,28 @@ func init() {
 	proxyCmd.Flags().String("metrics-addr", "127.0.0.1:9090", "Address to serve Prometheus /metrics and /healthz (set '0' to disable)")
 	proxyCmd.Flags().Bool("gzip-upstream", true, "Gzip-compress upstream HTTP payloads >= 512 bytes")
 	proxyCmd.Flags().Bool("dry-run", false, "Filter and scrub traffic locally without forwarding to an upstream URL")
+	proxyCmd.Flags().String("hash-key-file", "", "File holding the secret key for hashed PII (or set VARTIO_HASH_KEY; random per run if neither is set)")
 	proxyCmd.Flags().Duration("upstream-timeout", 10*time.Second, "Timeout per upstream HTTP forwarding request")
+}
+
+// loadHashKey reads the PII hash key from a file or, failing that, the environment value. There is no flag for
+// the key itself because command lines are visible to other users. A nil key means none was configured.
+func loadHashKey(path, envKey string) ([]byte, error) {
+	if path == "" {
+		if envKey == "" {
+			return nil, nil
+		}
+		return []byte(envKey), nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read hash key: %w", err)
+	}
+	key := bytes.TrimSpace(raw)
+	if len(key) == 0 {
+		return nil, fmt.Errorf("hash key file %q is empty", path)
+	}
+	return key, nil
 }
 
 func parseHeaderFlags(raw []string) (map[string]string, error) {

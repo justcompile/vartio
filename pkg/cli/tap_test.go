@@ -198,3 +198,22 @@ func TestTapUsesSeverityNumberWhenTextIsMissing(t *testing.T) {
 		}
 	}
 }
+
+func TestTapSeesNestedNumericAndScopePII(t *testing.T) {
+	body := `{"resourceLogs":[{"scopeLogs":[{
+		"scope":{"attributes":[{"key":"owner","value":{"stringValue":"anna@nordic.fi"}}]},
+		"logRecords":[{"traceId":"5b8efff798038103d269b633813fc60c","spanId":"eee19b7ec3c1b174","body":{"stringValue":"ok"},"attributes":[
+			{"key":"card","value":{"intValue":4111111111111111}},
+			{"key":"payload","value":{"kvlistValue":{"values":[{"key":"to","value":{"stringValue":"FI2112345600000785"}}]}}}
+		]}]}]}]}`
+	events, err := parseTapPayload([]byte(body))
+	if err != nil || len(events) != 1 {
+		t.Fatalf("events=%v err=%v", events, err)
+	}
+	counts := engine.AuditLogEvent(events[0]).PIICounts
+	for _, want := range []engine.PIIType{engine.PIIEmail, engine.PIICreditCard, engine.PIIIBAN} {
+		if counts[want] != 1 {
+			t.Errorf("%s: found %d, want 1 (all: %v)", want, counts[want], counts)
+		}
+	}
+}

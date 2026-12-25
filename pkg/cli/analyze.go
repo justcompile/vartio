@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"unicode"
+
+	"github.com/justcompile/vartio/pkg/engine"
 )
 
 func Analyze(filePath string) error {
@@ -88,8 +90,8 @@ func streamLogsFromReader(r io.Reader, onEvent func(map[string]any)) error {
 			return fmt.Errorf("expected '[', got %v", tok)
 		}
 		for dec.More() {
-			var ev map[string]any
-			if err := dec.Decode(&ev); err != nil {
+			ev, err := engine.DecodeNextEvent(dec)
+			if err != nil {
 				return fmt.Errorf("decode JSON array element: %w", err)
 			}
 			onEvent(ev)
@@ -103,8 +105,7 @@ func streamLogsFromReader(r io.Reader, onEvent func(map[string]any)) error {
 
 	// Stream sequence of JSON objects / NDJSON / JSONL
 	for {
-		var ev map[string]any
-		err := dec.Decode(&ev)
+		ev, err := engine.DecodeNextEvent(dec)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}

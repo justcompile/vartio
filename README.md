@@ -147,7 +147,19 @@ Flags:
 - `--listen-grpc` — OTLP/gRPC listen address (default `127.0.0.1:4317`; `0` to disable)
 - `--metrics-addr` — Prometheus `/metrics` & `/healthz` address (default `127.0.0.1:9090`; `0` to disable)
 - `--gzip-upstream` — Gzip-compress upstream payloads >= 512 bytes (default `true`)
+- `--hash-key-file` — File holding the secret key for `action: hash` (or set `VARTIO_HASH_KEY`; see below)
 - `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
+
+#### Hashed PII and the hash key
+
+`action: hash` replaces a value with a short HMAC-SHA256 token, so the same value always gets the same token and logs can still be correlated. The key must stay secret: IP addresses and national IDs have so few possible values that anyone holding the key can reverse the tokens. Under GDPR, hashed values are still pseudonymised personal data; use `action: redact` where you don't need correlation.
+
+If no key is set, the proxy picks a random one each time it starts, so tokens won't match across restarts or replicas. To keep them stable, give every replica the same key (at least 16 bytes):
+
+```bash
+openssl rand -hex 32 > vartio-hash.key && chmod 600 vartio-hash.key
+vartio proxy --hash-key-file vartio-hash.key --upstream ...
+```
 
 ### 5. Policy Rules, Exceptions (`when` / `unless`), and Trace-Aware Sampling
 

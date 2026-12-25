@@ -523,7 +523,7 @@ func BuildEvalContext(fields map[string]any, noiseClass string) EvalContext {
 			}
 		case "error", "err", "exception":
 			if v != nil {
-				ctx.Error = fmtSprintFast(v)
+				ctx.Error = ValueText(v)
 			}
 		case "env", "environment", "deploymentenvironment":
 			if s, ok := v.(string); ok {
