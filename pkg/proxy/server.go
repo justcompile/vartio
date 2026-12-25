@@ -103,9 +103,14 @@ func NewServer(opts Options) (*Server, error) {
 		policy = engine.DefaultPolicy()
 	}
 
+	rules, err := engine.CompileRuleEngine(policy)
+	if err != nil {
+		return nil, fmt.Errorf("compile policy rules: %w", err)
+	}
+
 	return &Server{
 		opts:    opts,
-		rules:   engine.NewRuleEngine(policy),
+		rules:   rules,
 		metrics: NewMetrics(),
 		httpClient: &http.Client{
 			Timeout: opts.UpstreamTimeout,

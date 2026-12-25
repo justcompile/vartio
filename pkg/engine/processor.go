@@ -118,13 +118,13 @@ var (
 	emailRegex          = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	jwtRegex            = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
 	ipv4Regex           = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
-	ipv6Regex           = regexp.MustCompile(`(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F:.]{1,15}|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F:.]{1,15}|[0-9a-fA-F]{1,4}::`)
+	ipv6Regex           = regexp.MustCompile(`(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F:.]*[0-9a-fA-F]|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F:.]*[0-9a-fA-F]|[0-9a-fA-F]{1,4}::`)
 	hetuRegex           = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
 	ytunnusRegex        = regexp.MustCompile(`\b\d{7}-\d\b`)
 	sePersonnummerRegex = regexp.MustCompile(`\b(?:19|20)?\d{6}[-+]\d{4}\b`)
 	noFodselsRegex      = regexp.MustCompile(`\b\d{11}\b`)
 	ibanRegex           = regexp.MustCompile(`\b(?:FI|SE|NO|DK|EE|DE)\d{2}(?:\s?[0-9A-Z]{4}){2,5}(?:\s?[0-9A-Z]{1,3})?\b`)
-	cardRegex           = regexp.MustCompile(`\b(?:\d[ -]*?){13,19}\b`)
+	cardRegex           = regexp.MustCompile(`\b(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})\b`)
 
 	// Template normalization regexes
 	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
@@ -166,9 +166,28 @@ var (
 		"statuscode": true, "latencyms": true, "service": true, "timestamp": true,
 	}
 
+	// Non-ICANN suffixes seen in Linux systemd units, container refs, and stack traces (e.g. getty@tty1.service)
+	nonEmailSuffixes = map[string]bool{
+		"service": true, "socket": true, "timer": true, "target": true, "slice": true,
+		"scope": true, "mount": true, "automount": true, "path": true, "swap": true,
+		"png": true, "jpg": true, "jpeg": true, "gif": true, "svg": true, "webp": true,
+		"js": true, "ts": true, "jsx": true, "tsx": true, "go": true, "py": true,
+		"jar": true, "class": true, "yaml": true, "yml": true, "json": true, "xml": true,
+		"log": true, "gz": true, "tar": true, "lock": true, "local": true, "internal": true,
+	}
+
 	// Official Finnish HETU modulo-31 lookup table
 	hetuCheckChars = "0123456789ABCDEFHJKLMNPRSTUVWXY"
 )
+
+func isValidEmailCandidate(candidate []byte) bool {
+	lastDot := bytes.LastIndexByte(candidate, '.')
+	if lastDot <= 0 || lastDot >= len(candidate)-1 {
+		return false
+	}
+	tld := strings.ToLower(string(candidate[lastDot+1:]))
+	return !nonEmailSuffixes[tld]
+}
 
 // isValidFinnishHetu verifies DD/MM calendar bounds and the official modulo-31 check digit.
 func isValidFinnishHetu(candidate []byte) bool {
@@ -376,7 +395,8 @@ func isValidIPv6Token(candidate []byte) bool {
 	return true
 }
 
-// isValidLuhn checks whether digits in candidate (ignoring spaces/dashes) pass the Luhn algorithm.
+// isValidLuhn checks whether digits in candidate represent a valid payment card IIN/MII prefix
+// and pass the ISO/IEC 7812 Luhn check-digit algorithm (preventing epoch timestamps and IDs from false-positiving).
 func isValidLuhn(candidate []byte) bool {
 	var digits [19]int
 	n := 0
@@ -394,6 +414,35 @@ func isValidLuhn(candidate []byte) bool {
 	if n < 13 || n > 19 {
 		return false
 	}
+
+	// Verify major industry identifier / IIN prefix:
+	// 4 = Visa, 51..55 = Mastercard, 2221..2720 = Mastercard 2-series,
+	// 34/37 = Amex, 30/36/38 = Diners, 35 = JCB, 60/62/64/65 = Discover/UnionPay
+	switch digits[0] {
+	case 4:
+	case 5:
+		if digits[1] < 1 || digits[1] > 5 {
+			return false
+		}
+	case 2:
+		iin4 := digits[0]*1000 + digits[1]*100 + digits[2]*10 + digits[3]
+		if iin4 < 2221 || iin4 > 2720 {
+			return false
+		}
+	case 3:
+		d2 := digits[0]*10 + digits[1]
+		if d2 != 30 && d2 != 34 && d2 != 35 && d2 != 36 && d2 != 37 && d2 != 38 {
+			return false
+		}
+	case 6:
+		d2 := digits[0]*10 + digits[1]
+		if d2 != 60 && d2 != 62 && d2 != 64 && d2 != 65 {
+			return false
+		}
+	default:
+		return false
+	}
+
 	sum := 0
 	alt := false
 	for i := n - 1; i >= 0; i-- {
@@ -501,6 +550,9 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 			checkedEmail = true
 			if actionFor(PIIEmail) != "" && actionFor(PIIEmail) != "allow" {
 				raw = emailRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if !isValidEmailCandidate(m) {
+						return m
+					}
 					return applyPIIReplacement(m, PIIEmail, "[REDACTED_EMAIL]", actionFor, res)
 				})
 			}
@@ -667,11 +719,60 @@ func inspectLogEvent(fields map[string]any, buildCleaned bool) EventResult {
 		res.Keep = false
 		res.NoiseReason = "oversized_payload"
 	}
+
+	// Built-in safety exception: never classify failing probes (4xx/5xx), explicit error fields,
+	// or ERROR/FATAL/CRITICAL events as droppable bloat during audit scanning.
+	if !res.Keep && isProtectedErrorEvent(fields, res.NoiseReason) {
+		res.Keep = true
+		res.NoiseReason = ""
+	}
+
 	if res.Keep && buildCleaned {
 		res.Cleaned = cleaned
 	}
 	res.Template = extractTemplate(fields)
 	return res
+}
+
+func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
+	var statusCode int
+	var level string
+	var hasErr bool
+
+	for k, v := range fields {
+		switch normalizeKey(k) {
+		case "statuscode", "httpstatuscode", "httpresponsestatuscode", "status":
+			if code, ok := toInt(v); ok {
+				statusCode = code
+			}
+		case "level", "severity", "loglevel":
+			if s, ok := v.(string); ok {
+				level = strings.ToUpper(strings.TrimSpace(s))
+			}
+		case "error", "err", "exception":
+			if v != nil && fmtSprintFast(v) != "" {
+				hasErr = true
+			}
+		case "message", "msg", "log":
+			if s, ok := v.(string); ok && statusCode == 0 {
+				statusCode = inferHTTPStatusFromMessage(s)
+			}
+		}
+	}
+
+	if hasErr {
+		return true
+	}
+	if level == "ERROR" || level == "FATAL" || level == "CRITICAL" {
+		return true
+	}
+	if noiseReason == "health_check" && statusCode >= 400 {
+		return true
+	}
+	if statusCode >= 500 {
+		return true
+	}
+	return false
 }
 
 func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCleaned bool) map[string]any {
@@ -780,6 +881,9 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 		case id == TrigEmailAt && !checkedEmail:
 			checkedEmail = true
 			raw = emailRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+				if !isValidEmailCandidate(m) {
+					return m
+				}
 				res.addPII(PIIEmail)
 				return []byte(hashPII(string(m)))
 			})
