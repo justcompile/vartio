@@ -340,3 +340,73 @@ func TestErrorBySeverityNumberIsNeverDropped(t *testing.T) {
 		}
 	}
 }
+
+func TestOTLPScrubsScopeNumbersAndBytes(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	str := func(s string) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: s}}
+	}
+	num := func(n int64) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: n}}
+	}
+	binary := []byte{0xff, 0xfe, 0x00}
+	req := &collectorlogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{ScopeLogs: []*logspb.ScopeLogs{{
+		Scope: &commonpb.InstrumentationScope{Name: "lib", Attributes: []*commonpb.KeyValue{{Key: "owner", Value: str("anna@nordic.fi")}}},
+		LogRecords: []*logspb.LogRecord{
+			{
+				Body: &commonpb.AnyValue{Value: &commonpb.AnyValue_BytesValue{BytesValue: []byte("paid FI2112345600000785")}},
+				Attributes: []*commonpb.KeyValue{
+					{Key: "card", Value: num(4111111111111111)},
+					{Key: "order_id", Value: num(1234567890123456789)},
+				},
+			},
+			{Body: &commonpb.AnyValue{Value: &commonpb.AnyValue_BytesValue{BytesValue: binary}}},
+		},
+	}}}}}
+
+	metrics := NewMetrics()
+	if kept, _ := ProcessOTLPRequest(req, rules, metrics); kept != 2 {
+		t.Fatalf("kept=%d, want 2", kept)
+	}
+	scope := req.ResourceLogs[0].ScopeLogs[0]
+	if got := scope.Scope.Attributes[0].Value.GetStringValue(); !strings.HasPrefix(got, "[HASH:") {
+		t.Errorf("scope attribute not scrubbed: %q", got)
+	}
+	rec := scope.LogRecords[0]
+	if got := string(rec.Body.GetBytesValue()); got != "paid [REDACTED_IBAN]" {
+		t.Errorf("bytes body not scrubbed: %q", got)
+	}
+	if got := rec.Attributes[0].Value.GetStringValue(); got != "[REDACTED_CARD]" {
+		t.Errorf("numeric card not scrubbed: %v", rec.Attributes[0])
+	}
+	if got := rec.Attributes[1].Value.GetIntValue(); got != 1234567890123456789 {
+		t.Errorf("ordinary integer changed: %v", rec.Attributes[1])
+	}
+	if got := scope.LogRecords[1].Body.GetBytesValue(); !bytes.Equal(got, binary) {
+		t.Errorf("binary body changed: %x", got)
+	}
+	if metrics.TotalPIIScrubbed() != 3 {
+		t.Errorf("scrubbed count = %d, want 3", metrics.TotalPIIScrubbed())
+	}
+}
+
+func TestJSONScrubsNumericPIIAndKeepsLargeIntegers(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const event = `{"card":4111111111111111,"items":[{"pnr":198112189876}],"order_id":1234567890123456789}`
+	const want = `{"card":"[REDACTED_CARD]","items":[{"pnr":"[REDACTED_SE_PNR]"}],"order_id":1234567890123456789}`
+	for in, wantOut := range map[string]string{event: want, "[" + event + "]": "[" + want + "]"} {
+		out, _, _, err := ProcessJSONBatch([]byte(in), rules, NewMetrics())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(out)); got != wantOut {
+			t.Errorf("got  %s\nwant %s", got, wantOut)
+		}
+	}
+}

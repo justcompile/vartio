@@ -32,6 +32,7 @@ type Options struct {
 	Headers         map[string]string // Extra HTTP headers sent upstream (e.g. DD-API-KEY, Authorization)
 	GzipUpstream    bool              // Compress forwarded upstream payloads with gzip
 	DryRun          bool              // Process & scrub traffic locally without forwarding upstream
+	HashKey         []byte            // Secret for "hash" PII actions; random per process if empty
 	UpstreamTimeout time.Duration     // HTTP timeout per upstream request (default 10s)
 }
 
@@ -106,6 +107,12 @@ func NewServer(opts Options) (*Server, error) {
 	rules, err := engine.CompileRuleEngine(policy)
 	if err != nil {
 		return nil, fmt.Errorf("compile policy rules: %w", err)
+	}
+
+	if len(opts.HashKey) > 0 {
+		if err := engine.SetHashKey(opts.HashKey); err != nil {
+			return nil, err
+		}
 	}
 
 	return &Server{
@@ -188,6 +195,9 @@ func (s *Server) Run(ctx context.Context) error {
 	fmt.Fprintf(os.Stderr, "vartio proxy started (%s)\n  OTLP/HTTP: http://%s/v1/logs\n", mode, httpLn.Addr().String())
 	if grpcSrv != nil {
 		fmt.Fprintf(os.Stderr, "  OTLP/gRPC: grpc://%s\n", s.opts.ListenGRPC)
+	}
+	if len(s.opts.HashKey) == 0 {
+		fmt.Fprintln(os.Stderr, "  warning: no hash key set; hashed PII won't match across restarts or replicas (see --hash-key-file)")
 	}
 	if metricsSrv != nil {
 		fmt.Fprintf(os.Stderr, "  Metrics:   http://%s/metrics\n", s.opts.MetricsAddr)

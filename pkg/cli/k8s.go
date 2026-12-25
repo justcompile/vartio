@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/justcompile/vartio/pkg/engine"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -177,8 +177,7 @@ func inferPodServiceName(pod corev1.Pod) string {
 func parseK8sLogLine(line, serviceName string) map[string]any {
 	trimmed := strings.TrimSpace(line)
 	if strings.HasPrefix(trimmed, "{") {
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+		if obj, err := engine.DecodeEvent([]byte(trimmed)); err == nil && obj != nil {
 			if _, ok := obj["service"]; !ok && serviceName != "" {
 				obj["service"] = serviceName
 			}

@@ -2,8 +2,6 @@ package engine
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"regexp"
@@ -116,16 +114,18 @@ var (
 	acMatcher = ahocorasick.NewMatcher(acDict)
 
 	// Compiled regexes (only invoked when Aho-Corasick or digit-count triggers hit)
-	emailRegex          = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
-	jwtRegex            = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
-	ipv4Regex           = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
-	ipv6Regex           = regexp.MustCompile(`(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F:.]*[0-9a-fA-F]|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F:.]*[0-9a-fA-F]|[0-9a-fA-F]{1,4}::`)
-	hetuRegex           = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
-	ytunnusRegex        = regexp.MustCompile(`\b\d{7}-\d\b`)
-	sePersonnummerRegex = regexp.MustCompile(`\b(?:19|20)?\d{6}[-+]\d{4}\b`)
-	noFodselsRegex      = regexp.MustCompile(`\b\d{11}\b`)
-	ibanRegex           = regexp.MustCompile(`\b(?:FI|SE|NO|DK|EE|DE)\d{2}(?:\s?[0-9A-Z]{4}){2,5}(?:\s?[0-9A-Z]{1,3})?\b`)
-	cardRegex           = regexp.MustCompile(`\b(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})\b`)
+	emailRegex            = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
+	jwtRegex              = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
+	ipv4Regex             = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
+	ipv6Regex             = regexp.MustCompile(`(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F:.]*[0-9a-fA-F]|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F:.]*[0-9a-fA-F]|[0-9a-fA-F]{1,4}::`)
+	hetuRegex             = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
+	ytunnusRegex          = regexp.MustCompile(`\b\d{7}-\d\b`)
+	sePersonnummerRegex   = regexp.MustCompile(`\b(?:19|20)?\d{6}[-+]\d{4}\b`)
+	noFodselsRegex        = regexp.MustCompile(`\b\d{11}\b`)
+	sePersonnummer12Regex = regexp.MustCompile(`\b(?:19|20)\d{10}\b`)
+	// One branch per country length: a looser pattern swallows a following word ("... 7466 SEK") and then fails validation.
+	ibanRegex = regexp.MustCompile(`\b(?:NO\d{2}(?:\s?\d{4}){2}\s?\d{3}|(?:FI|DK)\d{2}(?:\s?\d{4}){3}\s?\d{2}|EE\d{2}(?:\s?\d{4}){4}|DE\d{2}(?:\s?\d{4}){4}\s?\d{2}|SE\d{2}(?:\s?\d{4}){5})\b`)
+	cardRegex = regexp.MustCompile(`\b(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})\b`)
 
 	// Template normalization regexes
 	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
@@ -467,11 +467,6 @@ func twoDigits(a, b byte) int {
 	return int(a-'0')*10 + int(b-'0')
 }
 
-// HashPII produces a deterministic short SHA-256 hash so engineers can still correlate logs safely.
-func HashPII(val string) string {
-	return hashPII(val)
-}
-
 // NormalizeTemplate returns the normalized structural log template (up to 72 chars) for matching against policy rules.
 func NormalizeTemplate(msg string) string {
 	return normalizeTemplate(msg)
@@ -514,7 +509,7 @@ func applyPIIReplacement(val []byte, piiType PIIType, redactedLabel string, acti
 		return val
 	case "hash":
 		res.addPII(piiType)
-		return []byte(hashPII(string(val)))
+		return []byte(HashPII(string(val)))
 	default: // "redact"
 		res.addPII(piiType)
 		return []byte(redactedLabel)
@@ -636,6 +631,14 @@ func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, action
 			return m
 		})
 	}
+	if digits >= 12 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
+		raw = sePersonnummer12Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
+			if isValidSwedishPersonnummer(m) {
+				return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
+			}
+			return m
+		})
+	}
 	if digits >= 13 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
 		raw = cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 			if isValidLuhn(m) {
@@ -645,15 +648,6 @@ func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, action
 		})
 	}
 	return raw
-}
-
-func hashPII(val string) string {
-	sum := sha256.Sum256([]byte(val))
-	var out [19]byte
-	copy(out[:6], "[HASH:")
-	hex.Encode(out[6:18], sum[:6])
-	out[18] = ']'
-	return string(out[:])
 }
 
 func normalizeKey(k string) string {
@@ -751,7 +745,7 @@ func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
 				level = strings.ToUpper(strings.TrimSpace(s))
 			}
 		case "error", "err", "exception":
-			if v != nil && fmtSprintFast(v) != "" {
+			if v != nil && ValueText(v) != "" {
 				hasErr = true
 			}
 		case "message", "msg", "log":
@@ -805,13 +799,13 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 		}
 
 		if piiType, ok := sensitiveKeys[normK]; ok {
-			strVal := fmtSprintFast(v)
+			strVal := ValueText(v)
 			if piiType == PIIIPv4 && strings.ContainsRune(strVal, ':') && isValidIPv6Token([]byte(strVal)) {
 				piiType = PIIIPv6
 			}
 			res.addPII(piiType)
 			if buildCleaned {
-				out[k] = hashPII(strVal)
+				out[k] = HashPII(strVal)
 			}
 			continue
 		}
@@ -844,7 +838,16 @@ func inspectValue(v any, res *EventResult, buildCleaned bool) any {
 		}
 		return out
 	default:
-		return v
+		scrubbed, counts, found := ScrubNumber(v, nil)
+		if !found {
+			return v
+		}
+		for t, n := range counts {
+			for range n {
+				res.addPII(t)
+			}
+		}
+		return scrubbed
 	}
 }
 
@@ -886,7 +889,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 					return m
 				}
 				res.addPII(PIIEmail)
-				return []byte(hashPII(string(m)))
+				return []byte(HashPII(string(m)))
 			})
 
 		case id == TrigJWT && !checkedJWT:
@@ -900,7 +903,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 			checkedIPv4 = true
 			raw = ipv4Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
 				res.addPII(PIIIPv4)
-				return []byte(hashPII(string(m)))
+				return []byte(HashPII(string(m)))
 			})
 
 		case id == TrigColon && !checkedIPv6:
@@ -909,7 +912,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 				raw = ipv6Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
 					if isValidIPv6Token(m) {
 						res.addPII(PIIIPv6)
-						return []byte(hashPII(string(m)))
+						return []byte(HashPII(string(m)))
 					}
 					return m
 				})
@@ -973,6 +976,15 @@ func scanPureDigitPII(raw []byte, digits int, res *EventResult) []byte {
 			return m
 		})
 	}
+	if digits >= 12 {
+		raw = sePersonnummer12Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
+			if isValidSwedishPersonnummer(m) {
+				res.addPII(PIISEPersonnummer)
+				return []byte("[REDACTED_SE_PNR]")
+			}
+			return m
+		})
+	}
 	if digits >= 13 {
 		raw = cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 			if isValidLuhn(m) {
@@ -993,13 +1005,6 @@ func countDigitsString(s string) int {
 		}
 	}
 	return count
-}
-
-func fmtSprintFast(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
 }
 
 func estimateMapJSONBytes(m map[string]any) int {
@@ -1074,13 +1079,14 @@ func extractTemplate(fields map[string]any) string {
 }
 
 func normalizeTemplateTokens(msg string) string {
-	var hasDigit, hasAt, hasDot, hasColon, hasSep, hasMultiSpace bool
+	var hasAt, hasDot, hasColon, hasSep, hasMultiSpace bool
+	digits := 0
 	prevSpace := false
 	for i := 0; i < len(msg); i++ {
 		c := msg[i]
 		switch {
 		case c >= '0' && c <= '9':
-			hasDigit = true
+			digits++
 			prevSpace = false
 		case c == '@':
 			hasAt = true
@@ -1104,6 +1110,7 @@ func normalizeTemplateTokens(msg string) string {
 		}
 	}
 
+	hasDigit := digits > 0
 	t := strings.TrimSpace(msg)
 	if !hasDigit && !hasAt && !hasColon && !strings.Contains(t, "eyJ") {
 		if hasMultiSpace {
@@ -1132,8 +1139,11 @@ func normalizeTemplateTokens(msg string) string {
 	}
 	if hasDigit {
 		t = ibanRegex.ReplaceAllString(t, "<IBAN>")
-		if hasSep {
+		// Not gated on hasSep: the century marker is a letter for anyone born from 2000 (e.g. 131052A308T).
+		if digits >= 9 {
 			t = hetuRegex.ReplaceAllString(t, "<HETU>")
+		}
+		if hasSep {
 			t = ytunnusRegex.ReplaceAllString(t, "<YTUNNUS>")
 			t = sePersonnummerRegex.ReplaceAllString(t, "<SE_PNR>")
 		}

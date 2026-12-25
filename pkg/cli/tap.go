@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,13 +16,14 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/justcompile/vartio/pkg/engine"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
-	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
 	_ "google.golang.org/grpc/encoding/gzip" // Enable transparent gzip decompression on OTLP/gRPC
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -288,6 +288,11 @@ func extractOTLPLogEvents(req *collectorlogspb.ExportLogsServiceRequest) []map[s
 				for k, v := range resourceAttrs {
 					ev[k] = v
 				}
+				for _, attr := range sl.GetScope().GetAttributes() {
+					if val, ok := anyValueToGo(attr.GetValue()); ok {
+						ev[attr.GetKey()] = val
+					}
+				}
 				if service != "" {
 					ev["service"] = service
 				}
@@ -325,6 +330,8 @@ func anyValueToGo(v *commonpb.AnyValue) (any, bool) {
 		return val.DoubleValue, true
 	case *commonpb.AnyValue_BoolValue:
 		return val.BoolValue, true
+	case *commonpb.AnyValue_BytesValue:
+		return string(val.BytesValue), utf8.Valid(val.BytesValue)
 	case *commonpb.AnyValue_ArrayValue:
 		arr := make([]any, 0, len(val.ArrayValue.GetValues()))
 		for _, elem := range val.ArrayValue.GetValues() {
@@ -346,67 +353,6 @@ func anyValueToGo(v *commonpb.AnyValue) (any, bool) {
 	}
 }
 
-type otlpLogsRequest struct {
-	ResourceLogs []struct {
-		Resource struct {
-			Attributes []otlpAttr `json:"attributes"`
-		} `json:"resource"`
-		ScopeLogs []struct {
-			LogRecords []struct {
-				TimeUnixNano   string       `json:"timeUnixNano"`
-				SeverityNumber otlpSeverity `json:"severityNumber"`
-				SeverityText   string       `json:"severityText"`
-				Body           otlpValue    `json:"body"`
-				Attributes     []otlpAttr   `json:"attributes"`
-			} `json:"logRecords"`
-		} `json:"scopeLogs"`
-	} `json:"resourceLogs"`
-}
-
-// otlpSeverity accepts both encodings protobuf JSON allows for enums: the number or the enum name.
-type otlpSeverity int32
-
-func (s *otlpSeverity) UnmarshalJSON(b []byte) error {
-	var name string
-	if err := json.Unmarshal(b, &name); err == nil {
-		*s = otlpSeverity(logspb.SeverityNumber_value[name])
-		return nil
-	}
-	var n int32
-	if err := json.Unmarshal(b, &n); err != nil {
-		return err
-	}
-	*s = otlpSeverity(n)
-	return nil
-}
-
-type otlpAttr struct {
-	Key   string    `json:"key"`
-	Value otlpValue `json:"value"`
-}
-
-type otlpValue struct {
-	StringValue *string  `json:"stringValue"`
-	IntValue    *string  `json:"intValue"`
-	DoubleValue *float64 `json:"doubleValue"`
-	BoolValue   *bool    `json:"boolValue"`
-}
-
-func (v otlpValue) toAny() (any, bool) {
-	switch {
-	case v.StringValue != nil:
-		return *v.StringValue, true
-	case v.IntValue != nil:
-		return *v.IntValue, true
-	case v.DoubleValue != nil:
-		return *v.DoubleValue, true
-	case v.BoolValue != nil:
-		return *v.BoolValue, true
-	default:
-		return nil, false
-	}
-}
-
 func parseTapPayload(body []byte) ([]map[string]any, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
@@ -414,53 +360,18 @@ func parseTapPayload(body []byte) ([]map[string]any, error) {
 	}
 
 	// 1. Try OTLP/HTTP JSON (ExportLogsServiceRequest)
-	var otlpReq otlpLogsRequest
-	if err := json.Unmarshal(trimmed, &otlpReq); err == nil && len(otlpReq.ResourceLogs) > 0 {
-		var out []map[string]any
-		for _, rl := range otlpReq.ResourceLogs {
-			service := ""
-			resourceAttrs := make(map[string]any)
-			for _, attr := range rl.Resource.Attributes {
-				if val, ok := attr.Value.toAny(); ok {
-					if attr.Key == "service.name" {
-						service = fmt.Sprint(val)
-					} else {
-						resourceAttrs[attr.Key] = val
-					}
-				}
-			}
-
-			for _, sl := range rl.ScopeLogs {
-				for _, lr := range sl.LogRecords {
-					ev := make(map[string]any, len(resourceAttrs)+len(lr.Attributes)+3)
-					for k, v := range resourceAttrs {
-						ev[k] = v
-					}
-					if service != "" {
-						ev["service"] = service
-					}
-					if level := engine.OTLPLevel(lr.SeverityText, int32(lr.SeverityNumber)); level != "" {
-						ev["level"] = level
-					}
-					if msg, ok := lr.Body.toAny(); ok {
-						ev["message"] = msg
-					}
-					for _, attr := range lr.Attributes {
-						if val, ok := attr.Value.toAny(); ok {
-							ev[attr.Key] = val
-						}
-					}
-					out = append(out, ev)
-				}
-			}
+	if trimmed[0] == '{' && bytes.Contains(trimmed, []byte(`"resourceLogs"`)) {
+		var req collectorlogspb.ExportLogsServiceRequest
+		opts := protojson.UnmarshalOptions{DiscardUnknown: true}
+		if err := opts.Unmarshal(trimmed, &req); err == nil && len(req.GetResourceLogs()) > 0 {
+			return extractOTLPLogEvents(&req), nil
 		}
-		return out, nil
 	}
 
 	// 2. Fallback: JSON array
 	if trimmed[0] == '[' {
-		var arr []map[string]any
-		if err := json.Unmarshal(trimmed, &arr); err != nil {
+		arr, err := engine.DecodeEvents(trimmed)
+		if err != nil {
 			return nil, fmt.Errorf("invalid JSON array: %w", err)
 		}
 		return arr, nil
@@ -474,8 +385,8 @@ func parseTapPayload(body []byte) ([]map[string]any, error) {
 		if len(line) == 0 {
 			continue
 		}
-		var obj map[string]any
-		if err := json.Unmarshal(line, &obj); err != nil {
+		obj, err := engine.DecodeEvent(line)
+		if err != nil {
 			return nil, fmt.Errorf("invalid JSON/NDJSON payload: %w", err)
 		}
 		lines = append(lines, obj)
