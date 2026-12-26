@@ -132,7 +132,6 @@ var (
 	sePersonnummer12Regex = regexp.MustCompile(`\b(?:19|20)\d{10}\b`)
 	// One branch per country length: a looser pattern swallows a following word ("... 7466 SEK") and then fails validation.
 	ibanRegex = regexp.MustCompile(`\b(?:NO\d{2}(?:\s?\d{4}){2}\s?\d{3}|(?:FI|DK)\d{2}(?:\s?\d{4}){3}\s?\d{2}|EE\d{2}(?:\s?\d{4}){4}|DE\d{2}(?:\s?\d{4}){4}\s?\d{2}|SE\d{2}(?:\s?\d{4}){5})\b`)
-	cardRegex = regexp.MustCompile(`\b(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7}|\d{4}[ -]\d{6}[ -]\d{5})\b`)
 
 	// Confirms a probe trigger is a whole path segment. "/ready" is also an ordinary word, so it must be the
 	// entire path: "/orders/ready" and "/ready-for-pickup" are business traffic, not probes.
@@ -416,70 +415,6 @@ func isValidIPv6Token(candidate []byte) bool {
 	return true
 }
 
-// isValidLuhn checks whether digits in candidate represent a valid payment card IIN/MII prefix
-// and pass the ISO/IEC 7812 Luhn check-digit algorithm (preventing epoch timestamps and IDs from false-positiving).
-func isValidLuhn(candidate []byte) bool {
-	var digits [19]int
-	n := 0
-	for _, b := range candidate {
-		if b >= '0' && b <= '9' {
-			if n >= 19 {
-				return false
-			}
-			digits[n] = int(b - '0')
-			n++
-		} else if b != ' ' && b != '-' {
-			return false
-		}
-	}
-	if n < 13 || n > 19 {
-		return false
-	}
-
-	// Verify major industry identifier / IIN prefix:
-	// 4 = Visa, 51..55 = Mastercard, 2221..2720 = Mastercard 2-series,
-	// 34/37 = Amex, 30/36/38 = Diners, 35 = JCB, 60/62/64/65 = Discover/UnionPay
-	switch digits[0] {
-	case 4:
-	case 5:
-		if digits[1] < 1 || digits[1] > 5 {
-			return false
-		}
-	case 2:
-		iin4 := digits[0]*1000 + digits[1]*100 + digits[2]*10 + digits[3]
-		if iin4 < 2221 || iin4 > 2720 {
-			return false
-		}
-	case 3:
-		d2 := digits[0]*10 + digits[1]
-		if d2 != 30 && d2 != 34 && d2 != 35 && d2 != 36 && d2 != 37 && d2 != 38 {
-			return false
-		}
-	case 6:
-		d2 := digits[0]*10 + digits[1]
-		if d2 != 60 && d2 != 62 && d2 != 64 && d2 != 65 {
-			return false
-		}
-	default:
-		return false
-	}
-
-	sum := 0
-	alt := false
-	for i := n - 1; i >= 0; i-- {
-		d := digits[i]
-		if alt {
-			d *= 2
-			if d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-		alt = !alt
-	}
-	return sum%10 == 0
-}
-
 func twoDigits(a, b byte) int {
 	if a < '0' || a > '9' || b < '0' || b > '9' {
 		return -1
@@ -502,6 +437,9 @@ func ClassifySensitiveKey(k, val string) (PIIType, bool) {
 	normK := normalizeKey(k)
 	piiType, ok := sensitiveKeys[normK]
 	if !ok {
+		if isUnusualCardField(normK, val) {
+			return PIICreditCard, true
+		}
 		return classifySecretField(normK, val)
 	}
 	if piiType == PIIIPv4 && strings.ContainsRune(val, ':') && isValidIPv6Token([]byte(val)) {
@@ -671,11 +609,8 @@ func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, action
 		})
 	}
 	if digits >= 13 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
-		raw = cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidLuhn(m) {
-				return applyPIIReplacement(m, PIICreditCard, "[REDACTED_CARD]", actionFor, res)
-			}
-			return m
+		raw = replaceCards(raw, func(m []byte) []byte {
+			return applyPIIReplacement(m, PIICreditCard, "[REDACTED_CARD]", actionFor, res)
 		})
 	}
 	return raw
@@ -837,6 +772,14 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			res.addPII(piiType)
 			if buildCleaned {
 				out[k] = HashPII(strVal)
+			}
+			continue
+		}
+
+		if isCardKey(normK) && isUnusualCardField(normK, ValueText(v)) {
+			res.addPII(PIICreditCard)
+			if buildCleaned {
+				out[k] = "[REDACTED_CREDIT_CARD]"
 			}
 			continue
 		}
@@ -1042,12 +985,9 @@ func scanPureDigitPII(raw []byte, digits int, res *EventResult) []byte {
 		})
 	}
 	if digits >= 13 {
-		raw = cardRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidLuhn(m) {
-				res.addPII(PIICreditCard)
-				return []byte("[REDACTED_CARD]")
-			}
-			return m
+		raw = replaceCards(raw, func([]byte) []byte {
+			res.addPII(PIICreditCard)
+			return []byte("[REDACTED_CARD]")
 		})
 	}
 	return raw

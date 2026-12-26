@@ -446,3 +446,19 @@ func TestSecretFieldsAreRedacted(t *testing.T) {
 		t.Errorf("OTLP attributes leak secrets: %s", s)
 	}
 }
+
+func TestCardFieldsWithUnusualLengthsAreRedacted(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const in = `{"card":4000123456789012343,"ean":"4123456789011","pan":"4123456789011","trace_id":4000123456789012343}`
+	const want = `{"card":"[REDACTED_CREDIT_CARD]","ean":"4123456789011","pan":"[REDACTED_CREDIT_CARD]","trace_id":4000123456789012343}`
+	out, _, _, err := ProcessJSONBatch([]byte(in), rules, NewMetrics())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}

@@ -238,6 +238,12 @@ pii_rules:
     action: redact
 ```
 
+#### Card numbers
+
+Long IDs can look like card numbers, so a number must have a known card prefix, a valid Luhn check digit, and the network's usual length (16 digits for Visa and Mastercard, for example). Rarer lengths, such as 19-digit V PAY and old 13-digit Visa numbers, only count when a card word like `card`, `pan`, `visa`, or `kort` names the field or comes just before the number.
+
+About 3% of random 16-digit numbers still pass every check. They're masked, because a missed card is worse than a masked ID.
+
 Available expression variables: `service`, `level`, `message`, `class`, `status_code`, `latency_ms`, `error`, `env`, `trace_id`, `bytes`, and `fields["<key>"]`.
 
 ---
