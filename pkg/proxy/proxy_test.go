@@ -526,3 +526,35 @@ func TestInternalIPMaskingIsOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceRulesApplyToKubernetesNames(t *testing.T) {
+	policy := engine.Policy{Version: "1", PIIRules: []engine.PIIRedactRule{
+		{Type: engine.PIIEmail, Action: "allow", Services: []string{"mailer"}},
+		{Type: engine.PIIEmail, Action: "redact"},
+	}}
+	rules, err := engine.CompileRuleEngine(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for service, want := range map[string]string{"mailer": "to anna@nordic.fi", "other": "to [REDACTED_EMAIL]"} {
+		out, _, _, err := ProcessJSONBatch([]byte(`{"_msg":"to anna@nordic.fi","kubernetes.container_name":"`+service+`"}`), rules, NewMetrics())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(out), `"_msg":"`+want+`"`) {
+			t.Errorf("JSON from %s: %s", service, out)
+		}
+
+		str := func(s string) *commonpb.AnyValue {
+			return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: s}}
+		}
+		req := &collectorlogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{
+			Resource:  &resourcepb.Resource{Attributes: []*commonpb.KeyValue{{Key: "k8s.container.name", Value: str(service)}}},
+			ScopeLogs: []*logspb.ScopeLogs{{LogRecords: []*logspb.LogRecord{{Body: str("to anna@nordic.fi")}}}},
+		}}}
+		ProcessOTLPRequest(req, rules, NewMetrics())
+		if got := req.ResourceLogs[0].ScopeLogs[0].LogRecords[0].Body.GetStringValue(); got != want {
+			t.Errorf("OTLP from %s: %q, want %q", service, got, want)
+		}
+	}
+}

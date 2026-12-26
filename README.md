@@ -73,6 +73,16 @@ Flags:
 - `--fail-on-pii` — Exit with a non-zero status code if unmasked PII or secrets are detected (ideal for CI/CD gates)
 - `--export-config` — Optional path to write a YAML gateway policy file (e.g. `vartio-policy.yaml`)
 
+#### Exports from VictoriaLogs and other tools
+
+VictoriaLogs query results can be piped straight in:
+
+```bash
+curl -s http://localhost:9428/select/logsql/query -d 'query=_time:1h' | vartio analyze --file - --duration 1h
+```
+
+The message is read from `_msg`, `message`, `msg`, or `log`. The service comes from `service`, `service_name`, `app`, or `application`, and otherwise from the Kubernetes app label, deployment, or container name that collectors such as Fluent Bit, Vector, Filebeat, Datadog, and OpenTelemetry add. Rules for particular `services` use the same names.
+
 ### Preset Vendor & Cloud Egress Profiles (`--provider` & `--cloud`)
 
 Pass `--provider <name>` and/or `--cloud <topology>` on `analyze`, `tap`, `k8s`, or `demo` to model both vendor observability charges and source-cloud network/NAT egress (with separate ingest vs. egress savings broken out in the report):

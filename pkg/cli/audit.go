@@ -249,7 +249,7 @@ func BuildAuditReport(events []map[string]any, opts AuditOptions) AuditReport {
 }
 
 func parseEventTimestamp(ev map[string]any) (time.Time, bool) {
-	for _, key := range []string{"timestamp", "ts", "time", "@timestamp"} {
+	for _, key := range []string{"timestamp", "_time", "ts", "time", "@timestamp"} {
 		s, ok := ev[key].(string)
 		if !ok || s == "" {
 			continue

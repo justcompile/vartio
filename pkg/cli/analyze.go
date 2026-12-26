@@ -28,9 +28,13 @@ func AnalyzeWithOptions(filePath string, opts AuditOptions) error {
 	}
 
 	agg := NewAuditAggregator(opts)
+	add := func(ev map[string]any) {
+		engine.DropExportMetadata(ev)
+		agg.Add(ev)
+	}
 
 	if filePath == "-" {
-		if err := streamLogsFromReader(os.Stdin, agg.Add); err != nil {
+		if err := streamLogsFromReader(os.Stdin, add); err != nil {
 			return err
 		}
 		return finishAuditReport(agg.Report(), opts)
@@ -50,7 +54,7 @@ func AnalyzeWithOptions(filePath string, opts AuditOptions) error {
 	}
 	defer f.Close()
 
-	if err := streamLogsFromReader(f, agg.Add); err != nil {
+	if err := streamLogsFromReader(f, add); err != nil {
 		return err
 	}
 

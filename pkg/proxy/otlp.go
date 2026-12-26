@@ -78,6 +78,14 @@ func extractOTLPResourceMeta(rl *logspb.ResourceLogs) (service string, env strin
 			}
 		}
 	}
+	if service == "unknown" {
+		// Collectors often set only k8s.deployment.name or k8s.container.name
+		attrs := make(map[string]any, len(rl.GetResource().GetAttributes()))
+		for _, attr := range rl.GetResource().GetAttributes() {
+			attrs[attr.GetKey()] = anyValueToNative(attr.GetValue())
+		}
+		service = engine.ExtractService(attrs)
+	}
 	return service, env
 }
 

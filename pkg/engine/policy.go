@@ -520,7 +520,8 @@ func OTLPLevel(text string, number int32) string {
 // from a generic structured log map for rule evaluation.
 func BuildEvalContext(fields map[string]any, noiseClass string) EvalContext {
 	ctx := EvalContext{
-		Service: extractService(fields),
+		Service: ExtractService(fields),
+		Message: extractMessage(fields),
 		Class:   noiseClass,
 		Bytes:   estimateMapJSONBytes(fields),
 		Fields:  fields,
@@ -540,6 +541,8 @@ func BuildEvalContext(fields map[string]any, noiseClass string) EvalContext {
 		case "statuscode", "httpstatuscode", "httpresponsestatuscode", "status":
 			if code, ok := toInt(v); ok {
 				ctx.StatusCode = code
+			} else if errLevel := statusLevel(v); errLevel != "" {
+				ctx.Level = mergeLevel(ctx.Level, errLevel)
 			}
 		case "latencyms", "durationms", "elapsedms":
 			if ms, ok := toFloat64(v); ok {
