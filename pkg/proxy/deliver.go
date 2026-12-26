@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
+	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 // batch is one processed request, ready to forward.
@@ -24,34 +28,51 @@ type batch struct {
 }
 
 // deliver forwards a batch and records its outcome. Events count as forwarded only once the upstream accepts them.
-func (s *Server) deliver(ctx context.Context, b batch) error {
+// If the upstream took the batch but refused some events, or sent a warning, that is returned to pass on to the client.
+func (s *Server) deliver(ctx context.Context, b batch) (*collectorlogspb.ExportLogsPartialSuccess, error) {
 	s.metrics.EventsReceived.Add(int64(b.kept + b.dropped))
 	s.metrics.EventsDropped.Add(int64(b.dropped))
 
+	var partial *collectorlogspb.ExportLogsPartialSuccess
 	if b.kept > 0 && !s.opts.DryRun {
-		if err := s.forwardHTTP(ctx, b.payload, b.contentType); err != nil {
+		var err error
+		if partial, err = s.forwardHTTP(ctx, b.payload, b.contentType); err != nil {
 			s.metrics.UpstreamErrors.Add(1)
 			s.metrics.EventsFailed.Add(int64(b.kept))
-			return err
+			return nil, err
 		}
 	}
 
-	s.metrics.EventsForwarded.Add(int64(b.kept))
+	rejected := int64(0)
+	if partial != nil {
+		rejected = min(max(partial.RejectedLogRecords, 0), int64(b.kept))
+		partial.RejectedLogRecords = rejected
+	}
+	s.metrics.EventsFailed.Add(rejected)
+	s.metrics.EventsForwarded.Add(int64(b.kept) - rejected)
 	s.metrics.BytesForwarded.Add(int64(len(b.payload)))
 	if saved := b.received - len(b.payload); saved > 0 {
 		s.metrics.BytesSaved.Add(int64(saved))
 	}
-	return nil
+	return partial, nil
 }
 
 // upstreamError is a non-2xx response from the upstream.
 type upstreamError struct {
 	status     int
 	retryAfter string
+	redirect   string // Host that a 3xx response points to
 }
 
 func (e *upstreamError) Error() string {
+	if e.redirected() {
+		return fmt.Sprintf("upstream returned HTTP %d, a redirect to %q; set --upstream to the final address", e.status, e.redirect)
+	}
 	return fmt.Sprintf("upstream returned HTTP %d", e.status)
+}
+
+func (e *upstreamError) redirected() bool {
+	return e.status >= 300 && e.status < 400
 }
 
 // permanent reports whether sending the same request again would fail the same way.
@@ -97,7 +118,46 @@ func grpcError(ctx context.Context, err error) error {
 	return status.Error(code, err.Error())
 }
 
-func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType string) error {
+// newUpstreamClient returns a client that doesn't follow redirects. Following one would turn the POST into a GET without
+// the logs, take any 200 for success, and send the API key headers to the new address.
+func newUpstreamClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// withoutURL drops the address from an HTTP client error, as it may hold an API key and the error goes to clients.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// maxUpstreamResponse is how much of a response is read. OTLP responses are far smaller.
+const maxUpstreamResponse = 64 << 10
+
+// partialSuccess returns what an OTLP upstream said about a batch it accepted, or nil if it had nothing to report.
+func partialSuccess(contentType string, body []byte) *collectorlogspb.ExportLogsPartialSuccess {
+	var resp collectorlogspb.ExportLogsServiceResponse
+	var err error
+	if isProtobuf(contentType) {
+		err = proto.Unmarshal(body, &resp)
+	} else {
+		err = protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(body, &resp)
+	}
+	p := resp.GetPartialSuccess()
+	if err != nil || p.GetRejectedLogRecords() == 0 && p.GetErrorMessage() == "" {
+		return nil // Upstreams that don't speak OTLP answer in their own way
+	}
+	return p
+}
+
+func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType string) (*collectorlogspb.ExportLogsPartialSuccess, error) {
 	sendBody := payload
 	compressed := false
 	if s.opts.GzipUpstream && len(payload) >= 512 {
@@ -114,7 +174,7 @@ func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType st
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return nil, ctx.Err()
 			case <-time.After(time.Duration(attempt*150) * time.Millisecond):
 			}
 		}
@@ -122,7 +182,7 @@ func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType st
 		s.metrics.UpstreamRequests.Add(1)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.opts.UpstreamURL, bytes.NewReader(sendBody))
 		if err != nil {
-			return err
+			return nil, withoutURL(err)
 		}
 		req.Header.Set("Content-Type", contentType)
 		if compressed {
@@ -134,20 +194,23 @@ func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType st
 
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = withoutURL(err)
 			continue
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponse))
 		_ = resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return nil
+			return partialSuccess(resp.Header.Get("Content-Type"), body), nil
 		}
 		ue := &upstreamError{status: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
-		if ue.permanent() {
-			return ue
+		if loc, err := resp.Location(); err == nil {
+			ue.redirect = loc.Host
+		}
+		if ue.permanent() || ue.redirected() {
+			return nil, ue
 		}
 		lastErr = ue
 	}
-	return lastErr
+	return nil, lastErr
 }

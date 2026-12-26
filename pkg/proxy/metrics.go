@@ -71,7 +71,7 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	fmt.Fprintf(w, "# TYPE vartio_proxy_events_dropped_total counter\n")
 	fmt.Fprintf(w, "vartio_proxy_events_dropped_total %d\n", m.EventsDropped.Load())
 
-	fmt.Fprintf(w, "# HELP vartio_proxy_events_failed_total Total log events the upstream did not accept. Clients may resend them.\n")
+	fmt.Fprintf(w, "# HELP vartio_proxy_events_failed_total Total log events the upstream did not accept. Clients may resend them, unless the upstream rejected them individually.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_events_failed_total counter\n")
 	fmt.Fprintf(w, "vartio_proxy_events_failed_total %d\n", m.EventsFailed.Load())
 

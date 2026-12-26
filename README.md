@@ -149,11 +149,14 @@ Enforce a `vartio-policy.yaml` file (generated via `--export-config`, or omit `-
 # 1. Generate a policy from your sample logs
 vartio analyze --file logs.json --export-config vartio-policy.yaml
 
-# 2. Run the inline OTLP/HTTP (:4318) + OTLP/gRPC (:4317) edge proxy
+# 2. Put your vendor's API key in a file that only you can read
+(umask 077 && echo 'Api-Key=YOUR_KEY' > vartio-headers.txt)
+
+# 3. Run the inline OTLP/HTTP (:4318) + OTLP/gRPC (:4317) edge proxy
 vartio proxy \
   --policy vartio-policy.yaml \
   --upstream https://otlp.eu01.nr-data.net/v1/logs \
-  --header "Api-Key=YOUR_KEY" \
+  --headers-file vartio-headers.txt \
   --listen-http 0.0.0.0:4318 \
   --listen-grpc 0.0.0.0:4317 \
   --metrics-addr 0.0.0.0:9090
@@ -162,12 +165,15 @@ vartio proxy \
 Flags:
 - `-p, --policy` — Path to YAML gateway policy file (uses default noise + PII rules if omitted)
 - `-u, --upstream` — Upstream HTTP log intake URL (required unless `--dry-run` is set)
-- `-H, --header` — Repeatable `Key=Value` upstream HTTP header (e.g. `DD-API-KEY=...`, `Authorization=Bearer ...`)
+- `--headers-file` — File holding upstream HTTP headers such as API keys, one `Key=Value` per line (or set `VARTIO_HEADERS`; see below)
+- `-H, --header` — Repeatable `Key=Value` upstream HTTP header. Overrides the file. Other users on the machine can see command lines, so keep API keys out of it
 - `--listen-http` — OTLP/HTTP & JSON/NDJSON listen address (default `127.0.0.1:4318`)
 - `--listen-grpc` — OTLP/gRPC listen address (default `127.0.0.1:4317`; `0` to disable)
 - `--metrics-addr` — Prometheus `/metrics` & `/healthz` address (default `127.0.0.1:9090`; `0` to disable)
 - `--gzip-upstream` — Gzip-compress upstream payloads >= 512 bytes (default `true`)
 - `--hash-key-file` — File holding the secret key for `action: hash` (or set `VARTIO_HASH_KEY`; see below)
+- `--upstream-timeout` — Time limit for each try at sending a batch upstream (default `10s`)
+- `--shutdown-timeout` — How long requests in progress may take to finish on shutdown (default `25s`)
 - `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
 
 #### Delivery and retries
@@ -178,9 +184,27 @@ The proxy tries each batch up to three times, then reports the failure to the cl
 |---|---|---|---|
 | Unreachable, timeout, or `5xx` | `502` (or `503`) | `UNAVAILABLE` | Yes |
 | `429` | `429` with `Retry-After` | `UNAVAILABLE` | Yes |
+| Redirect (`3xx`) | `502` | `UNAVAILABLE` | Yes |
+| Accepted, but some logs rejected | `200` with `partialSuccess` | The same, in the response | No |
 | Other `4xx` (e.g. a bad API key) | The same `4xx` | `UNAUTHENTICATED`, `PERMISSION_DENIED`, or `INVALID_ARGUMENT` | No |
 
 Bodies over 10 MiB, as sent or after decompression, are refused with `413` (`RESOURCE_EXHAUSTED` over gRPC). Events the upstream didn't accept are counted in `vartio_proxy_events_failed_total`, not as forwarded, so alert on that metric.
+
+Redirects aren't followed, as that would lose the logs and could send your API key to another address. Set `--upstream` to the final address, including `https://`.
+
+The proxy only takes logs. Traces and metrics sent to `/v1/traces` or `/v1/metrics` get a `404`, so point those exporters straight at your collector or vendor.
+
+On `SIGTERM` or Ctrl-C, the proxy stops taking new requests and gives those in progress up to `--shutdown-timeout` to finish. The default fits the 30 seconds Kubernetes allows. A batch that needs all three tries can take longer; it's then cut off, and the client resends it.
+
+#### API keys
+
+`VARTIO_HEADERS` takes the same format as `--headers-file`, which suits a Kubernetes secret:
+
+```bash
+VARTIO_HEADERS='Api-Key=YOUR_KEY' vartio proxy --upstream ...
+```
+
+If a header is set more than once, `--header` wins over the file, and the file over the environment. If your vendor puts the key in the address itself, set `VARTIO_UPSTREAM` instead of `--upstream`. Only the scheme and host are ever printed.
 
 #### Hashed PII and the hash key
 
