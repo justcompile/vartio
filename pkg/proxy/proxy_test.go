@@ -492,3 +492,37 @@ func TestErrorInBodyTextIsNeverDropped(t *testing.T) {
 		}
 	}
 }
+
+func TestInternalIPMaskingIsOptIn(t *testing.T) {
+	const in = `{"client_ip":"10.0.0.1","message":"10.0.0.2 to 81.2.69.142","ua_version":"24.1.2.80"}`
+	masked := engine.DefaultPolicy()
+	for i := range masked.PIIRules {
+		if masked.PIIRules[i].Type == engine.PIIInternalIP || masked.PIIRules[i].Type == engine.PIIIPv4 {
+			masked.PIIRules[i].Action = "redact"
+		}
+	}
+	for name, c := range map[string]struct {
+		policy   engine.Policy
+		want     string
+		scrubbed int
+	}{
+		"default": {engine.DefaultPolicy(), `{"client_ip":"10.0.0.1","message":"10.0.0.2 to ` + engine.HashPII("81.2.69.142") + `","ua_version":"24.1.2.80"}`, 1},
+		"masked":  {masked, `{"client_ip":"[REDACTED_INTERNAL_IP]","message":"[REDACTED_INTERNAL_IP] to [REDACTED_IPV4]","ua_version":"24.1.2.80"}`, 3},
+	} {
+		rules, err := engine.CompileRuleEngine(c.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metrics := NewMetrics()
+		out, _, _, err := ProcessJSONBatch([]byte(in), rules, metrics)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.TrimSpace(string(out)); got != c.want {
+			t.Errorf("%s: got  %s\nwant %s", name, got, c.want)
+		}
+		if got := metrics.TotalPIIScrubbed(); int(got) != c.scrubbed {
+			t.Errorf("%s: scrubbed %d, want %d", name, got, c.scrubbed)
+		}
+	}
+}

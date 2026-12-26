@@ -52,6 +52,9 @@ func TestExportGatewayConfig(t *testing.T) {
 	}
 	// Neither this service nor most of these types appeared in the sample.
 	for _, piiType := range engine.AllPIITypes() {
+		if piiType == engine.PIIInternalIP {
+			continue // Allowed by default
+		}
 		if got := rules.ActionForPII("unseen-service", piiType); got != "redact" && got != "hash" {
 			t.Errorf("exported policy leaves %s unmasked for an unseen service (action %q)", piiType, got)
 		}

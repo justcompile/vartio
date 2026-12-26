@@ -239,11 +239,11 @@ func scrubOTLPKeyValue(kv *commonpb.KeyValue, actionFn func(engine.PIIType) stri
 		return ""
 	}
 	key := kv.GetKey()
-	if engine.IsSafeKey(key) {
+	rawStr := anyValueAsString(kv.GetValue())
+	if engine.IsSafeField(key, rawStr) {
 		return ""
 	}
 
-	rawStr := anyValueAsString(kv.GetValue())
 	if piiType, ok := engine.ClassifySensitiveKey(key, rawStr); ok {
 		action := actionFn(piiType)
 		switch action {
@@ -427,12 +427,12 @@ func scrubJSONMap(fields map[string]any, actionFn func(engine.PIIType) string, m
 	firstNoise := ""
 
 	for k, v := range fields {
-		if engine.IsSafeKey(k) {
+		strVal := engine.ValueText(v)
+		if engine.IsSafeField(k, strVal) {
 			out[k] = v
 			continue
 		}
 
-		strVal := engine.ValueText(v)
 		_, isMap := v.(map[string]any)
 		if piiType, ok := engine.ClassifySensitiveKey(k, strVal); ok && !(isMap && engine.IsSecretKey(k)) {
 			action := actionFn(piiType)

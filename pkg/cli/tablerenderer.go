@@ -140,6 +140,8 @@ func piiLabel(t PIIType) string {
 		return "Unmasked IPv4 addresses"
 	case engine.PIIIPv6:
 		return "Unmasked IPv6 addresses"
+	case engine.PIIInternalIP:
+		return "Internal IP addresses"
 	case engine.PIIJWT:
 		return "Unredacted JWT tokens"
 	case engine.PIIIBAN:

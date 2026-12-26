@@ -27,6 +27,10 @@ const (
 	PIIIBAN            PIIType = "iban"
 	PIICreditCard      PIIType = "credit_card"
 	PIISecret          PIIType = "secret"
+
+	// PIIInternalIP covers private, loopback and other addresses that don't identify anyone on the internet. It's
+	// allowed by default and never reported, but a policy can mask it.
+	PIIInternalIP PIIType = "internal_ip"
 )
 
 // OversizedPayloadBytes is the byte threshold above which a single log event is flagged as bloat.
@@ -46,6 +50,7 @@ func AllPIITypes() []PIIType {
 		PIIIBAN,
 		PIICreditCard,
 		PIISecret,
+		PIIInternalIP,
 	}
 }
 
@@ -70,6 +75,14 @@ type EventResult struct {
 	Cleaned     map[string]any
 
 	secrets secretKind // Secret patterns triggered by any string, so the template gets the same masking
+}
+
+func (r *EventResult) hashExternalIP(m []byte, t PIIType) []byte {
+	if t == PIIInternalIP {
+		return m
+	}
+	r.addPII(t)
+	return []byte(HashPII(string(m)))
 }
 
 func (r *EventResult) addPII(t PIIType) {
@@ -125,8 +138,6 @@ var (
 	// Compiled regexes (only invoked when Aho-Corasick or digit-count triggers hit)
 	emailRegex            = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	jwtRegex              = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
-	ipv4Regex             = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
-	ipv6Regex             = regexp.MustCompile(`(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F:.]*[0-9a-fA-F]|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F:.]*[0-9a-fA-F]|[0-9a-fA-F]{1,4}::`)
 	hetuRegex             = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
 	ytunnusRegex          = regexp.MustCompile(`\b\d{7}-\d\b`)
 	sePersonnummerRegex   = regexp.MustCompile(`\b(?:19|20)?\d{6}[-+]\d{4}\b`)
@@ -430,9 +441,11 @@ func NormalizeTemplate(msg string) string {
 	return normalizeTemplate(msg)
 }
 
-// IsSafeKey reports whether key is a known safe metadata field (e.g. service, timestamp, status_code).
-func IsSafeKey(k string) bool {
-	return safeKeys[normalizeKey(k)]
+// IsSafeField reports whether a field needs no scrubbing: known safe metadata (e.g. service, timestamp, status_code),
+// or a version number.
+func IsSafeField(k, val string) bool {
+	normK := normalizeKey(k)
+	return safeKeys[normK] || isVersionField(normK, val)
 }
 
 // ClassifySensitiveKey checks if key is a known sensitive field (e.g. email, client_ip, hetu) and returns its PIIType.
@@ -445,10 +458,7 @@ func ClassifySensitiveKey(k, val string) (PIIType, bool) {
 		}
 		return classifySecretField(normK, val)
 	}
-	if piiType == PIIIPv4 && strings.ContainsRune(val, ':') && isValidIPv6Token([]byte(val)) {
-		piiType = PIIIPv6
-	}
-	return piiType, true
+	return classifyIPField(piiType, val), true
 }
 
 // ScrubText scans s for noise triggers and PII, applying actionFor(PIIType) ("redact", "hash", or "" to skip).
@@ -533,20 +543,14 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 			}
 		case id == TrigDot && !checkedIPv4 && digits >= 4:
 			checkedIPv4 = true
-			if actionFor(PIIIPv4) != "" && actionFor(PIIIPv4) != "allow" {
-				raw = ipv4Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-					return applyPIIReplacement(m, PIIIPv4, "[REDACTED_IPV4]", actionFor, res)
-				})
-			}
+			raw = replaceIPv4(raw, func(m []byte, t PIIType) []byte {
+				return applyPIIReplacement(m, t, "[REDACTED_"+strings.ToUpper(string(t))+"]", actionFor, res)
+			})
 		case id == TrigColon && !checkedIPv6:
 			checkedIPv6 = true
-			if actionFor(PIIIPv6) != "" && actionFor(PIIIPv6) != "allow" &&
-				(bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7) {
-				raw = ipv6Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-					if isValidIPv6Token(m) {
-						return applyPIIReplacement(m, PIIIPv6, "[REDACTED_IPV6]", actionFor, res)
-					}
-					return m
+			if bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7 {
+				raw = replaceIPv6(raw, func(m []byte, t PIIType) []byte {
+					return applyPIIReplacement(m, t, "[REDACTED_"+strings.ToUpper(string(t))+"]", actionFor, res)
 				})
 			}
 		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN && digits >= 11:
@@ -768,7 +772,7 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			}
 		}
 
-		if safeKeys[normK] {
+		if sv, isStr := v.(string); safeKeys[normK] || isStr && isVersionField(normK, sv) {
 			if buildCleaned {
 				out[k] = v
 			}
@@ -777,8 +781,12 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 
 		if piiType, ok := sensitiveKeys[normK]; ok {
 			strVal := ValueText(v)
-			if piiType == PIIIPv4 && strings.ContainsRune(strVal, ':') && isValidIPv6Token([]byte(strVal)) {
-				piiType = PIIIPv6
+			piiType = classifyIPField(piiType, strVal)
+			if piiType == PIIInternalIP {
+				if buildCleaned {
+					out[k] = v
+				}
+				continue
 			}
 			res.addPII(piiType)
 			if buildCleaned {
@@ -911,21 +919,12 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 
 		case id == TrigDot && !checkedIPv4 && digits >= 4:
 			checkedIPv4 = true
-			raw = ipv4Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-				res.addPII(PIIIPv4)
-				return []byte(HashPII(string(m)))
-			})
+			raw = replaceIPv4(raw, res.hashExternalIP)
 
 		case id == TrigColon && !checkedIPv6:
 			checkedIPv6 = true
 			if bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7 {
-				raw = ipv6Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-					if isValidIPv6Token(m) {
-						res.addPII(PIIIPv6)
-						return []byte(HashPII(string(m)))
-					}
-					return m
-				})
+				raw = replaceIPv6(raw, res.hashExternalIP)
 			}
 
 		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN && digits >= 11:
