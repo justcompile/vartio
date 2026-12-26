@@ -4,7 +4,7 @@
 
 `vartio` is a single-binary, read-only Go CLI that inspects your logs locally in memory—never sending telemetry or customer data over the network—to surface:
 
-- **Log bloat & cost savings:** Identifies repetitive health checks (`/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
+- **Log bloat & cost savings:** Identifies repetitive health checks (`/health`, `/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
 - **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, passwords, API keys and other credentials, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
 - **Exportable policy & inline edge gateway:** Generates a ready-to-use YAML policy (`--export-config`) with drop rules from detected noise and PII rules for every supported type, and enforces it in flight with `vartio proxy` (OTLP/HTTP, OTLP/gRPC, JSON/NDJSON, and Prometheus `/metrics`).
 
@@ -186,6 +186,8 @@ vartio proxy --hash-key-file vartio-hash.key --upstream ...
 ### 5. Policy Rules, Exceptions (`when` / `unless`), and Trace-Aware Sampling
 
 Policies exported by `--export-config` automatically include safety exceptions so failing probes (`4xx`/`5xx`), high-latency spikes, and error logs are **never** silently dropped.
+
+If an event has no level field, as with plain container logs, `vartio` looks for one in the message before dropping it: `ERROR` near the start, `level=error`, `"severity": "ERROR"`, or a stack trace. Other names for errors, such as `SEVERE` or `PANIC`, count as `ERROR`, `CRITICAL`, or `FATAL` in rule expressions. An event with a level field that isn't an error, such as `INFO`, is taken at its word.
 
 They also mask every supported PII type for all services, including those not seen in the sample. To exempt a service, add an `action: allow` rule with `services: [...]` above the matching rule.
 

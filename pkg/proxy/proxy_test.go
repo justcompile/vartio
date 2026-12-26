@@ -462,3 +462,33 @@ func TestCardFieldsWithUnusualLengthsAreRedacted(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 }
+
+// Container logs often arrive over OTLP with no severity at all, only a level in the text.
+func TestErrorInBodyTextIsNeverDropped(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("x", engine.OversizedPayloadBytes+1)
+	for _, c := range []struct {
+		severity, body string
+		kept           int
+	}{
+		{"", "2026-01-02 10:00:00 ERROR 1 --- [app] " + big, 1},
+		{"SEVERE", big, 1},
+		{"", "2026-01-02 10:00:00 INFO 1 --- [app] " + big, 0},
+		{"INFO", big, 0},
+		{"", `"GET /health HTTP/1.1" 503`, 1},
+		{"", `"GET /health HTTP/1.1" 200`, 0},
+	} {
+		req := &collectorlogspb.ExportLogsServiceRequest{ResourceLogs: []*logspb.ResourceLogs{{
+			ScopeLogs: []*logspb.ScopeLogs{{LogRecords: []*logspb.LogRecord{{
+				SeverityText: c.severity,
+				Body:         &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: c.body}},
+			}}}},
+		}}}
+		if kept, _ := ProcessOTLPRequest(req, rules, NewMetrics()); kept != c.kept {
+			t.Errorf("severity %q, body %.45q: kept=%d, want %d", c.severity, c.body, kept, c.kept)
+		}
+	}
+}
