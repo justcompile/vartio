@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -33,10 +34,13 @@ func (s *Server) deliver(ctx context.Context, b batch) (*collectorlogspb.ExportL
 	s.metrics.EventsReceived.Add(int64(b.kept + b.dropped))
 	s.metrics.EventsDropped.Add(int64(b.dropped))
 
+	size := len(b.payload)
 	var partial *collectorlogspb.ExportLogsPartialSuccess
 	if b.kept > 0 && !s.opts.DryRun {
+		payload := b.payload
+		b.payload = nil // Only the compressed copy needs to stay in memory while the upstream answers
 		var err error
-		if partial, err = s.forwardHTTP(ctx, b.payload, b.contentType); err != nil {
+		if partial, err = s.forwardHTTP(ctx, payload, b.contentType); err != nil {
 			s.metrics.UpstreamErrors.Add(1)
 			s.metrics.EventsFailed.Add(int64(b.kept))
 			return nil, err
@@ -50,8 +54,8 @@ func (s *Server) deliver(ctx context.Context, b batch) (*collectorlogspb.ExportL
 	}
 	s.metrics.EventsFailed.Add(rejected)
 	s.metrics.EventsForwarded.Add(int64(b.kept) - rejected)
-	s.metrics.BytesForwarded.Add(int64(len(b.payload)))
-	if saved := b.received - len(b.payload); saved > 0 {
+	s.metrics.BytesForwarded.Add(int64(size))
+	if saved := b.received - size; saved > 0 {
 		s.metrics.BytesSaved.Add(int64(saved))
 	}
 	return partial, nil
@@ -118,11 +122,18 @@ func grpcError(ctx context.Context, err error) error {
 	return status.Error(code, err.Error())
 }
 
+const maxIdleUpstreamConns = 256
+
 // newUpstreamClient returns a client that doesn't follow redirects. Following one would turn the POST into a GET without
 // the logs, take any 200 for success, and send the API key headers to the new address.
 func newUpstreamClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// The default keeps two idle connections, so under load nearly every batch would open a new one
+	transport.MaxIdleConns = maxIdleUpstreamConns
+	transport.MaxIdleConnsPerHost = maxIdleUpstreamConns
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -157,16 +168,21 @@ func partialSuccess(contentType string, body []byte) *collectorlogspb.ExportLogs
 	return p
 }
 
+// gzipWriters saves allocating most of a megabyte for every batch.
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(nil) }}
+
 func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType string) (*collectorlogspb.ExportLogsPartialSuccess, error) {
 	sendBody := payload
 	compressed := false
 	if s.opts.GzipUpstream && len(payload) >= 512 {
 		var gzBuf bytes.Buffer
-		gz := gzip.NewWriter(&gzBuf)
+		gz := gzipWriters.Get().(*gzip.Writer)
+		gz.Reset(&gzBuf)
 		if _, err := gz.Write(payload); err == nil && gz.Close() == nil {
 			sendBody = gzBuf.Bytes()
 			compressed = true
 		}
+		gzipWriters.Put(gz)
 	}
 
 	var lastErr error

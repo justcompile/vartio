@@ -10,18 +10,16 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/justcompile/vartio/pkg/engine"
 	"github.com/justcompile/vartio/pkg/ingest"
 	collectorlogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	_ "google.golang.org/grpc/encoding/gzip" // Enable transparent gzip on OTLP/gRPC
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,6 +38,7 @@ type Options struct {
 	DryRun          bool              // Process & scrub traffic locally without forwarding upstream
 	HashKey         []byte            // Secret for "hash" PII actions; random per process if empty
 	UpstreamTimeout time.Duration     // HTTP timeout per upstream request (default 10s)
+	MaxInFlightMB   int               // Log data that requests in progress may hold, in MiB (default 64)
 	ShutdownTimeout time.Duration     // How long requests in progress may take to finish on shutdown (default 25s)
 }
 
@@ -49,30 +48,10 @@ type Server struct {
 	metrics    *Metrics
 	uncovered  []engine.PIIType // PII types the policy has no rule for
 	httpClient *http.Client
-}
 
-type grpcProxyService struct {
-	collectorlogspb.UnimplementedLogsServiceServer
-	srv *Server
-}
-
-func (g *grpcProxyService) Export(ctx context.Context, req *collectorlogspb.ExportLogsServiceRequest) (*collectorlogspb.ExportLogsServiceResponse, error) {
-	rawIn := proto.Size(req)
-	kept, dropped := ProcessOTLPRequest(req, g.srv.rules, g.srv.metrics)
-	g.srv.metrics.BytesReceived.Add(int64(rawIn))
-
-	b := batch{received: rawIn, contentType: "application/x-protobuf", kept: kept, dropped: dropped}
-	if kept > 0 {
-		var err error
-		if b.payload, err = proto.Marshal(req); err != nil {
-			return nil, status.Errorf(codes.Internal, "marshal scrubbed OTLP request: %v", err)
-		}
-	}
-	partial, err := g.srv.deliver(ctx, b)
-	if err != nil {
-		return nil, grpcError(ctx, err)
-	}
-	return &collectorlogspb.ExportLogsServiceResponse{PartialSuccess: partial}, nil
+	inFlight    budget
+	cpus        chan struct{} // Holds one entry per batch being processed
+	readTimeout time.Duration
 }
 
 // NewServer validates Options, loads or defaults the GatewayPolicy, and prepares the proxy server.
@@ -87,6 +66,10 @@ func NewServer(opts Options) (*Server, error) {
 		if _, err := upstreamHost(opts.UpstreamURL); err != nil {
 			return nil, err
 		}
+	}
+	maxInFlight, err := maxInFlightBytes(opts.MaxInFlightMB)
+	if err != nil {
+		return nil, err
 	}
 	if opts.UpstreamTimeout <= 0 {
 		opts.UpstreamTimeout = 10 * time.Second
@@ -123,6 +106,10 @@ func NewServer(opts Options) (*Server, error) {
 		uncovered:  policy.UncoveredPIITypes(),
 		metrics:    NewMetrics(),
 		httpClient: newUpstreamClient(opts.UpstreamTimeout),
+
+		inFlight:    budget{max: maxInFlight},
+		cpus:        make(chan struct{}, runtime.GOMAXPROCS(0)),
+		readTimeout: requestReadTimeout,
 	}, nil
 }
 
@@ -153,6 +140,7 @@ func (s *Server) Run(ctx context.Context) error {
 	httpSrv := &http.Server{
 		Handler:           s.newIngestMux(),
 		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       idleTimeout,
 	}
 
 	errCh := make(chan error, 3)
@@ -162,17 +150,16 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
-	var grpcSrv *grpc.Server
+	var grpcSrv *http.Server
 	if addr := strings.TrimSpace(s.opts.ListenGRPC); addr != "" && addr != "0" {
 		grpcLn, err := net.Listen("tcp", addr)
 		if err != nil {
 			_ = httpLn.Close()
 			return fmt.Errorf("listen gRPC on %s: %w", addr, err)
 		}
-		grpcSrv = grpc.NewServer(grpc.MaxRecvMsgSize(ingest.MaxBodyBytes))
-		collectorlogspb.RegisterLogsServiceServer(grpcSrv, &grpcProxyService{srv: s})
+		grpcSrv = s.newGRPCServer()
 		go func() {
-			if err := grpcSrv.Serve(grpcLn); err != nil {
+			if err := grpcSrv.Serve(grpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -183,7 +170,7 @@ func (s *Server) Run(ctx context.Context) error {
 		metricsLn, err := net.Listen("tcp", addr)
 		if err != nil {
 			if grpcSrv != nil {
-				grpcSrv.Stop()
+				_ = grpcSrv.Close()
 			}
 			_ = httpLn.Close()
 			return fmt.Errorf("listen metrics on %s: %w", addr, err)
@@ -237,22 +224,25 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 // drain stops taking new requests and waits for those in progress. It reports whether they all finished in time.
-func (s *Server) drain(httpSrv *http.Server, grpcSrv *grpc.Server) bool {
+func (s *Server) drain(servers ...*http.Server) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ShutdownTimeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
-	if grpcSrv != nil {
-		wg.Go(grpcSrv.GracefulStop)
-		stop := context.AfterFunc(ctx, grpcSrv.Stop) // Makes GracefulStop return
-		defer stop()
-	}
-	err := httpSrv.Shutdown(ctx)
-	if err != nil {
-		_ = httpSrv.Close()
+	var cutOff atomic.Bool
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		wg.Go(func() {
+			if err := srv.Shutdown(ctx); err != nil {
+				cutOff.Store(true)
+				_ = srv.Close()
+			}
+		})
 	}
 	wg.Wait()
-	return err == nil && ctx.Err() == nil
+	return !cutOff.Load()
 }
 
 func (s *Server) printShutdownSummary() {
@@ -278,6 +268,8 @@ func (s *Server) newMetricsMux() http.Handler {
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		s.metrics.WritePrometheus(w)
+		fmt.Fprintf(w, "# HELP vartio_proxy_in_flight_bytes Log data held by requests in progress.\n# TYPE vartio_proxy_in_flight_bytes gauge\nvartio_proxy_in_flight_bytes %d\n", s.inFlight.used.Load())
+		fmt.Fprintf(w, "# HELP vartio_proxy_in_flight_limit_bytes Requests are refused above this much data in progress.\n# TYPE vartio_proxy_in_flight_limit_bytes gauge\nvartio_proxy_in_flight_limit_bytes %d\n", s.inFlight.max)
 	})
 	return mux
 }
@@ -303,14 +295,22 @@ func (s *Server) handleIngestHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := ingest.ReadBody(w, r)
+	defer func() {
+		if reason := recover(); reason != nil {
+			s.crashed(reason)
+			http.Error(w, errCrashed.Error(), http.StatusInternalServerError)
+		}
+	}()
+	sh := &share{budget: &s.inFlight}
+	defer sh.release()
+
+	body, err := s.readBody(w, r, sh)
 	if err != nil {
-		http.Error(w, err.Error(), ingest.StatusCode(err))
 		return
 	}
 	s.metrics.BytesReceived.Add(int64(len(body)))
 
-	b, err := s.processBody(body, r.Header.Get("Content-Type"))
+	b, err := s.process(r.Context(), func() (batch, error) { return s.processBody(body, r.Header.Get("Content-Type")) })
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -336,6 +336,27 @@ func (s *Server) handleIngestHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
+}
+
+// readBody reads a request's body, counting it towards sh. If that fails, it answers the request itself.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request, sh *share) ([]byte, error) {
+	conn := http.NewResponseController(w)
+	_ = conn.SetReadDeadline(time.Now().Add(s.readTimeout))
+	body, err := ingest.ReadBody(w, r, sh.grow)
+	switch {
+	case err == nil:
+		_ = conn.SetReadDeadline(time.Time{}) // Forwarding may take longer, and a deadline would cut it off
+	case errors.Is(err, errBusy):
+		s.metrics.RequestsRefused.Add(1)
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, errBusy.Error(), http.StatusServiceUnavailable)
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		// Not 408, which OpenTelemetry clients don't retry
+		http.Error(w, fmt.Sprintf("request took longer than %s to arrive", s.readTimeout), http.StatusServiceUnavailable)
+	default:
+		http.Error(w, err.Error(), ingest.StatusCode(err))
+	}
+	return body, err
 }
 
 func isProtobuf(contentType string) bool {

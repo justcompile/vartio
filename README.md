@@ -173,6 +173,7 @@ Flags:
 - `--gzip-upstream` — Gzip-compress upstream payloads >= 512 bytes (default `true`)
 - `--hash-key-file` — File holding the secret key for `action: hash` (or set `VARTIO_HASH_KEY`; see below)
 - `--upstream-timeout` — Time limit for each try at sending a batch upstream (default `10s`)
+- `--max-in-flight-mb` — Log data that requests in progress may hold, in MiB; above it, clients are told to retry (default `64`; see below)
 - `--shutdown-timeout` — How long requests in progress may take to finish on shutdown (default `25s`)
 - `--dry-run` — Filter, scrub, and serve Prometheus metrics locally without forwarding upstream
 
@@ -185,7 +186,9 @@ The proxy tries each batch up to three times, then reports the failure to the cl
 | Unreachable, timeout, or `5xx` | `502` (or `503`) | `UNAVAILABLE` | Yes |
 | `429` | `429` with `Retry-After` | `UNAVAILABLE` | Yes |
 | Redirect (`3xx`) | `502` | `UNAVAILABLE` | Yes |
+| None, as the proxy is full or the request took over 30s to arrive | `503` | `UNAVAILABLE` | Yes |
 | Accepted, but some logs rejected | `200` with `partialSuccess` | The same, in the response | No |
+| None, as the proxy hit a bug (please report it) | `500` | `INTERNAL` | No |
 | Other `4xx` (e.g. a bad API key) | The same `4xx` | `UNAUTHENTICATED`, `PERMISSION_DENIED`, or `INVALID_ARGUMENT` | No |
 
 Bodies over 10 MiB, as sent or after decompression, are refused with `413` (`RESOURCE_EXHAUSTED` over gRPC). Events the upstream didn't accept are counted in `vartio_proxy_events_failed_total`, not as forwarded, so alert on that metric.
@@ -195,6 +198,12 @@ Redirects aren't followed, as that would lose the logs and could send your API k
 The proxy only takes logs. Traces and metrics sent to `/v1/traces` or `/v1/metrics` get a `404`, so point those exporters straight at your collector or vendor.
 
 On `SIGTERM` or Ctrl-C, the proxy stops taking new requests and gives those in progress up to `--shutdown-timeout` to finish. The default fits the 30 seconds Kubernetes allows. A batch that needs all three tries can take longer; it's then cut off, and the client resends it.
+
+#### Memory and overload
+
+If the upstream slows down or clients send more than it can take, requests pile up in the proxy. Once they hold `--max-in-flight-mb` of log data between them, counted after decompression, new ones are told to retry until there's room. Watch `vartio_proxy_requests_refused_total` and `vartio_proxy_in_flight_bytes`: refusals now and then are fine, but steady ones mean the upstream can't keep up or the limit is too low.
+
+Decoding a batch takes several times its size in memory, so the proxy decodes at most one per CPU at a time. Its memory use is therefore higher than the limit, and depends on the number of CPUs. In overload tests with 8 MB batches, it peaked at 310–560 MB with the default limit, on 2 to 14 CPUs, and at 190 MB with `--max-in-flight-mb 16` on 2 CPUs. Allow 1 GB for the default, or 512 MB with a limit of 16. The lowest limit is 10, the size of the largest request.
 
 #### API keys
 

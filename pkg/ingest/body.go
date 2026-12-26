@@ -17,16 +17,41 @@ const MaxBodyBytes = 10 << 20
 // fits would lose the rest while telling the client that everything arrived.
 var ErrBodyTooLarge = fmt.Errorf("request body exceeds %d MiB; send smaller batches", MaxBodyBytes>>20)
 
-// ReadBody reads a request body, decompressing gzip.
-func ReadBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
-	var reader io.Reader = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
+// meteredReader reports how much is read, and stops with the error that grow returns, if any.
+type meteredReader struct {
+	io.Reader
+	grow func(n int) error
+}
+
+func (m meteredReader) Read(p []byte) (int, error) {
+	n, err := m.Reader.Read(p)
+	if n > 0 {
+		if growErr := m.grow(n); growErr != nil {
+			return 0, growErr
+		}
+	}
+	return n, err
+}
+
+// ReadBody reads a request body, decompressing gzip. If grow isn't nil, it's called with the size of each piece read, and
+// can stop the reading by returning an error.
+func ReadBody(w http.ResponseWriter, r *http.Request, grow func(n int) error) ([]byte, error) {
+	compressed := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip")
+	return ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes), compressed, grow)
+}
+
+// ReadAll is ReadBody for a body, gzipped or not, that comes from reader.
+func ReadAll(reader io.Reader, gzipped bool, grow func(n int) error) ([]byte, error) {
+	if gzipped {
 		gz, err := gzip.NewReader(reader)
 		if err != nil {
 			return nil, fmt.Errorf("invalid gzip body: %w", err)
 		}
 		defer func() { _ = gz.Close() }()
 		reader = gz
+	}
+	if grow != nil {
+		reader = meteredReader{reader, grow}
 	}
 	data, err := io.ReadAll(io.LimitReader(reader, MaxBodyBytes+1))
 	var tooLarge *http.MaxBytesError

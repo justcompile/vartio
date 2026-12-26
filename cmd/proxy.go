@@ -41,6 +41,7 @@ var proxyCmd = &cobra.Command{
 			DryRun:          viper.GetBool("dry-run"),
 			HashKey:         hashKey,
 			UpstreamTimeout: viper.GetDuration("upstream-timeout"),
+			MaxInFlightMB:   viper.GetInt("max-in-flight-mb"),
 			ShutdownTimeout: viper.GetDuration("shutdown-timeout"),
 		}
 
@@ -65,6 +66,7 @@ func init() {
 	proxyCmd.Flags().Bool("dry-run", false, "Filter and scrub traffic locally without forwarding to an upstream URL")
 	proxyCmd.Flags().String("hash-key-file", "", "File holding the secret key for hashed PII (or set VARTIO_HASH_KEY; random per run if neither is set)")
 	proxyCmd.Flags().Duration("upstream-timeout", 10*time.Second, "Timeout per upstream HTTP forwarding request")
+	proxyCmd.Flags().Int("max-in-flight-mb", proxy.DefaultMaxInFlightMB, "Log data that requests in progress may hold, in MiB; clients are told to retry above it")
 	proxyCmd.Flags().Duration("shutdown-timeout", proxy.DefaultShutdownTimeout, "How long requests in progress may take to finish on shutdown")
 }
 
