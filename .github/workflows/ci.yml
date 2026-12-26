@@ -158,9 +158,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Gives this job its own cache, as it builds without cgo and the other job builds with it
+          cache-dependency-path: |
+            go.sum
+            Dockerfile
 
+      # Built the way releases are, so that the same binary can go into the image
       - name: Build vartio
-        run: go build -o vartio .
+        run: CGO_ENABLED=0 go build -ldflags "-s -w" -o vartio .
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.15.1
@@ -304,10 +309,8 @@ jobs:
       - name: Build container image
         run: |
           mkdir image
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOARCH=$arch go build -ldflags "-s -w" -o "image/vartio-linux-$arch" .
-            docker build --platform "linux/$arch" -t "vartio:$arch" .
-          done
+          cp vartio image/vartio-linux-amd64
+          docker build -t vartio:amd64 .
           docker run --rm vartio:amd64 --version
           kind load docker-image vartio:amd64 --name chart-testing
 
