@@ -55,10 +55,10 @@ func TestNordicIDValidators(t *testing.T) {
 		t.Fatal("expected invalid Swedish Personnummer checksum/month to fail")
 	}
 
-	if !isValidNorwegianFodselsnummer([]byte("15078550020")) {
+	if !isValidNorwegianFodselsnummer([]byte("15078512323")) {
 		t.Fatal("expected valid Norwegian Fødselsnummer to pass")
 	}
-	if isValidNorwegianFodselsnummer([]byte("15078550021")) || isValidNorwegianFodselsnummer([]byte("99078550020")) {
+	if isValidNorwegianFodselsnummer([]byte("15078512321")) || isValidNorwegianFodselsnummer([]byte("99078512323")) {
 		t.Fatal("expected invalid Norwegian Fødselsnummer checksum/day to fail")
 	}
 }
@@ -132,7 +132,7 @@ func TestProcessAndInspectLogEvent(t *testing.T) {
 			"timestamp": "2026-12-04T19:55:00+02:00",
 			"client_ip": "2001:db8:85a3::8a2e:370:7334",
 			"message": "SE user 19811218-9876 (IBAN SE45 5000 0000 0583 9825 7466), " +
-				"NO user 15078550020 (IBAN NO93 8601 1117 947), FI21 1234 5600 0007 85, card 4111111111111111 " +
+				"NO user 15078512323 (IBAN NO93 8601 1117 947), FI21 1234 5600 0007 85, card 4111111111111111 " +
 				"from 2a00:1450:400f:80d::200e at 2026-12-04T19:55:01+02:00",
 		}
 		res := InspectLogEvent(ev)
