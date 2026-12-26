@@ -379,7 +379,12 @@ jobs:
           done
           kubectl -n proxy rollout status deployment/upstream deployment/proxy --timeout=60s
 
+          # A connection made before Kubernetes has finished setting up a service can hang for minutes, while a new one
+          # works, so the client first keeps trying until each address answers.
           kubectl -n proxy run client --image=busybox:1.36 --restart=Never --command -- sh -c '
+            for address in proxy:4318 proxy:9090 upstream:4318 upstream:9090; do
+              until timeout 2 wget -q -O /dev/null "http://$address/readyz"; do sleep 0.5; done
+            done
             for i in $(seq 100); do echo "{\"message\":\"customer$i@nordiccorp.fi HETU 131052-308T IBAN FI2112345600000785\"}"; done > /tmp/logs
             wget -q -O- --header "Content-Type: application/x-ndjson" --post-file /tmp/logs http://proxy:4318/v1/logs
             wget -q -O- http://proxy:9090/metrics | sed "s/^/proxy /"
@@ -397,4 +402,4 @@ jobs:
 
       - name: Show the proxy's logs
         if: failure()
-        run: kubectl -n proxy get pods; kubectl -n proxy logs -l app=proxy --tail=50
+        run: kubectl -n proxy get pods; kubectl -n proxy logs client --tail=20; kubectl -n proxy logs -l app=proxy --tail=50
