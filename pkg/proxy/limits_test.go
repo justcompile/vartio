@@ -207,7 +207,7 @@ func TestUpstreamConnectionsAreReused(t *testing.T) {
 
 func TestCrashOnlyFailsItsOwnRequest(t *testing.T) {
 	s, url := newTestProxy(t, func(http.ResponseWriter, *http.Request) { t.Error("forwarded") })
-	s.rules = nil // Makes processing crash
+	s.policy.Store(&activePolicy{}) // Makes processing crash
 	for i := range int64(3) {
 		if resp := post(t, url, strings.NewReader(`{"message":"a"}`)); resp.StatusCode != http.StatusInternalServerError {
 			t.Errorf("HTTP: got %d", resp.StatusCode)

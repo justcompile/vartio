@@ -72,14 +72,23 @@ func LoadPolicy(path string) (Policy, error) {
 	if err != nil {
 		return Policy{}, fmt.Errorf("read policy file %q: %w", path, err)
 	}
+	p, err := ParsePolicy(raw)
+	if err != nil {
+		return Policy{}, fmt.Errorf("policy file %q: %w", path, err)
+	}
+	return p, nil
+}
+
+// ParsePolicy parses a YAML policy, rejecting unknown fields.
+func ParsePolicy(raw []byte) (Policy, error) {
 	var p Policy
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil {
 		if errors.Is(err, io.EOF) {
-			return Policy{}, fmt.Errorf("policy file %q is empty", path)
+			return Policy{}, errors.New("policy is empty")
 		}
-		return Policy{}, fmt.Errorf("parse policy YAML %q: %w", path, err)
+		return Policy{}, fmt.Errorf("parse policy YAML: %w", err)
 	}
 	return p, nil
 }
