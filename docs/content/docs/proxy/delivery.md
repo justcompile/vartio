@@ -1,6 +1,6 @@
 ---
 title: Delivery and retries
-weight: 2
+weight: 3
 description: What happens to logs when the upstream fails
 ---
 
@@ -14,6 +14,7 @@ The proxy tries each batch up to three times, then reports the failure to the cl
 | None, as the proxy is full or the request took over 30s to arrive | `503` | `UNAVAILABLE` | Yes |
 | Accepted, but some logs rejected | `200` with `partialSuccess` | The same, in the response | No |
 | None, as the proxy hit a bug (please report it) | `500` | `INTERNAL` | No |
+| None, as the client's [token](security.md#tokens) was missing or wrong | `401` | `UNAUTHENTICATED` | No |
 | Other `4xx` (e.g. a bad API key) | The same `4xx` | `UNAUTHENTICATED`, `PERMISSION_DENIED`, or `INVALID_ARGUMENT` | No |
 
 Events the upstream didn't accept are counted in `vartio_proxy_events_failed_total`, not as forwarded, so alert on that metric.

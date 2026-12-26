@@ -18,11 +18,12 @@ max-in-flight-mb: 32
 
 vartio looks for `config.yaml` in the current directory, then in `~/.vartio/`. Use `--config` for a file elsewhere.
 
-Two secrets have no flag, as other users on the machine can see command lines:
+Three secrets have no flag, as other users on the machine can see command lines:
 
 | Variable | Meaning | As a file |
 |---|---|---|
 | `VARTIO_HEADERS` | Headers to send upstream, such as API keys, one `Key=Value` per line | `--headers-file` |
 | `VARTIO_HASH_KEY` | The secret key for hashed values | `--hash-key-file` |
+| `VARTIO_CLIENT_TOKENS` | Tokens that clients must send, one per line | `--client-tokens-file` |
 
-If both are given, headers are combined and the file wins where they differ. For the hash key, only the file is used.
+If both are given, headers are combined and the file wins where they differ. For the other two, only the file is used.

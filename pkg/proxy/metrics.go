@@ -31,6 +31,12 @@ type Metrics struct {
 	PolicyReloadFailures atomic.Int64
 	PolicyOutdated       atomic.Int64 // 1 while the policy file can't be used
 
+	AuthFailures   atomic.Int64
+	TLSErrors      atomic.Int64
+	TLSOutdated    atomic.Int64 // 1 while the TLS files can't be used
+	TokensOutdated atomic.Int64 // 1 while the client tokens file can't be used
+	certExpiry     atomic.Int64 // Unix time
+
 	Processing   prometheus.Histogram
 	UpstreamTime prometheus.Histogram
 
@@ -63,6 +69,11 @@ func NewMetrics() *Metrics {
 	m.counter("policy_reloads_total", "Times a changed policy file was put into effect.", &m.PolicyReloads)
 	m.counter("policy_reload_failures_total", "Times a changed policy file couldn't be used.", &m.PolicyReloadFailures)
 	m.gauge("policy_outdated", "1 while the policy file can't be used and an earlier policy is in effect.", m.PolicyOutdated.Load)
+
+	m.counter("auth_failures_total", "Requests refused because the client's token was missing or wrong.", &m.AuthFailures)
+	m.counter("tls_errors_total", "Connections that failed because of TLS, such as a missing or expired client certificate.", &m.TLSErrors)
+	m.gauge("tls_outdated", "1 while changed TLS files can't be used and the earlier ones are in effect.", m.TLSOutdated.Load)
+	m.gauge("client_tokens_outdated", "1 while a changed client tokens file can't be used and the earlier tokens are in effect.", m.TokensOutdated.Load)
 
 	m.Processing = m.histogram("processing_seconds", "Time to decode, filter and scrub a batch, not counting any wait for a free CPU.")
 	m.UpstreamTime = m.histogram("upstream_seconds", "Time the upstream took to answer each try at sending a batch, or to fail.")

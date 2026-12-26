@@ -66,6 +66,8 @@ Run the inline OTLP/JSON edge gateway to drop log bloat and scrub EU/Nordic PII 
 
 | Flag | Meaning |
 |---|---|
+| `--client-ca-file` | Only accept clients with a certificate signed by an authority in this PEM file (needs --tls-cert-file; reloaded when it changes)<br>Variable: `VARTIO_CLIENT_CA_FILE` |
+| `--client-tokens-file` | Only accept clients that send a token from this file, one per line, as 'Authorization: Bearer <token>' (reloaded when it changes; or set VARTIO_CLIENT_TOKENS)<br>Variable: `VARTIO_CLIENT_TOKENS_FILE` |
 | `--dry-run` | Filter and scrub traffic locally without forwarding to an upstream URL<br>Variable: `VARTIO_DRY_RUN`. Default: `false` |
 | `--gzip-upstream` | Gzip-compress upstream HTTP payloads >= 512 bytes<br>Variable: `VARTIO_GZIP_UPSTREAM`. Default: `true` |
 | `--hash-key-file` | File holding the secret key for hashed PII (or set VARTIO_HASH_KEY; random per run if neither is set)<br>Variable: `VARTIO_HASH_KEY_FILE` |
@@ -79,6 +81,8 @@ Run the inline OTLP/JSON edge gateway to drop log bloat and scrub EU/Nordic PII 
 | `-p`, `--policy` | Path to YAML gateway policy file (from --export-config; reloaded when it changes; uses default rules if omitted)<br>Variable: `VARTIO_POLICY` |
 | `--shutdown-delay` | How long to keep taking requests after /readyz starts to fail on shutdown<br>Variable: `VARTIO_SHUTDOWN_DELAY`. Default: `0s` |
 | `--shutdown-timeout` | How long requests in progress may take to finish on shutdown<br>Variable: `VARTIO_SHUTDOWN_TIMEOUT`. Default: `25s` |
+| `--tls-cert-file` | Certificate for incoming HTTP and gRPC connections, in PEM format; turns on TLS (reloaded when it changes)<br>Variable: `VARTIO_TLS_CERT_FILE` |
+| `--tls-key-file` | Private key of --tls-cert-file<br>Variable: `VARTIO_TLS_KEY_FILE` |
 | `-u`, `--upstream` | Upstream HTTP log intake URL (e.g. http://otel-collector:4318/v1/logs)<br>Variable: `VARTIO_UPSTREAM` |
 | `--upstream-timeout` | Timeout per upstream HTTP forwarding request<br>Variable: `VARTIO_UPSTREAM_TIMEOUT`. Default: `10s` |
 

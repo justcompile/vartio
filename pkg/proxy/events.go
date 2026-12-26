@@ -3,9 +3,12 @@ package proxy
 import (
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,6 +21,8 @@ const (
 // that keeps happening once a minute instead of once per request.
 type events struct {
 	*slog.Logger
+
+	tlsErrors *atomic.Int64 // Counts connections that failed because of TLS
 
 	mu       sync.Mutex
 	repeats  map[string]*repeat
@@ -49,8 +54,8 @@ func newEvents(format string, out io.Writer) (*events, error) {
 }
 
 // repeated warns about something that may happen on every request. count is how much of it there was this time, and the
-// log shows the total since the last one.
-func (e *events) repeated(msg string, count int64) {
+// log shows the total since the last one. attrs describe the latest case.
+func (e *events) repeated(msg string, count int64, attrs ...any) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	r := e.repeats[msg]
@@ -60,7 +65,7 @@ func (e *events) repeated(msg string, count int64) {
 	}
 	r.count += count
 	if now := time.Now(); now.Sub(r.last) >= repeatLogsEvery {
-		e.Warn(msg, "count", r.count)
+		e.Warn(msg, append([]any{"count", r.count}, attrs...)...)
 		r.last, r.count = now, 0
 	}
 }
@@ -98,6 +103,28 @@ func (e *events) newServer(h http.Handler) *http.Server {
 		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       idleTimeout,
-		ErrorLog:          slog.NewLogLogger(e.Handler(), slog.LevelWarn),
+		ErrorLog:          log.New(serverErrors{e}, "", 0),
 	}
+}
+
+// serverErrors receives what Go's HTTP server has to say. A client with TLS problems can cause a message for every
+// connection, so those are logged like other repeated problems.
+type serverErrors struct{ *events }
+
+func (e serverErrors) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	detail, isTLS := strings.CutPrefix(msg, "http: TLS handshake error from ")
+	if !isTLS {
+		e.Warn(msg)
+		return len(p), nil
+	}
+	client, reason, _ := strings.Cut(detail, ": ")
+	if reason == "EOF" { // Something only checked that the port is open, as load balancers do
+		return len(p), nil
+	}
+	if e.tlsErrors != nil {
+		e.tlsErrors.Add(1)
+	}
+	e.repeated("clients failed to connect over TLS", 1, "last_client", client, "last_error", reason)
+	return len(p), nil
 }

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -30,6 +31,12 @@ var proxyCmd = &cobra.Command{
 			return err
 		}
 
+		// Set but empty is probably a mistake, such as an empty Kubernetes secret, and would let anyone in
+		clientTokens, set := os.LookupEnv("VARTIO_CLIENT_TOKENS")
+		if set && strings.TrimSpace(clientTokens) == "" && viper.GetString("client-tokens-file") == "" {
+			return errors.New("VARTIO_CLIENT_TOKENS is set but has no tokens; unset it to accept logs from anyone")
+		}
+
 		opts := proxy.Options{
 			ListenHTTP:      viper.GetString("listen-http"),
 			ListenGRPC:      viper.GetString("listen-grpc"),
@@ -45,6 +52,12 @@ var proxyCmd = &cobra.Command{
 			LogFormat:       viper.GetString("log-format"),
 			ShutdownDelay:   viper.GetDuration("shutdown-delay"),
 			ShutdownTimeout: viper.GetDuration("shutdown-timeout"),
+
+			TLSCertFile:      viper.GetString("tls-cert-file"),
+			TLSKeyFile:       viper.GetString("tls-key-file"),
+			ClientCAFile:     viper.GetString("client-ca-file"),
+			ClientTokensFile: viper.GetString("client-tokens-file"),
+			ClientTokens:     clientTokens,
 		}
 
 		srv, err := proxy.NewServer(opts)
@@ -71,6 +84,10 @@ func init() {
 	proxyCmd.Flags().Int("max-in-flight-mb", proxy.DefaultMaxInFlightMB, "Log data that requests in progress may hold, in MiB; clients are told to retry above it")
 	proxyCmd.Flags().String("log-format", "text", "Format of the proxy's own log: 'text' or 'json'")
 	proxyCmd.Flags().Duration("shutdown-delay", 0, "How long to keep taking requests after /readyz starts to fail on shutdown")
+	proxyCmd.Flags().String("tls-cert-file", "", "Certificate for incoming HTTP and gRPC connections, in PEM format; turns on TLS (reloaded when it changes)")
+	proxyCmd.Flags().String("tls-key-file", "", "Private key of --tls-cert-file")
+	proxyCmd.Flags().String("client-ca-file", "", "Only accept clients with a certificate signed by an authority in this PEM file (needs --tls-cert-file; reloaded when it changes)")
+	proxyCmd.Flags().String("client-tokens-file", "", "Only accept clients that send a token from this file, one per line, as 'Authorization: Bearer <token>' (reloaded when it changes; or set VARTIO_CLIENT_TOKENS)")
 	proxyCmd.Flags().Duration("shutdown-timeout", proxy.DefaultShutdownTimeout, "How long requests in progress may take to finish on shutdown")
 }
 

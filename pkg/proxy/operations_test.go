@@ -131,10 +131,10 @@ func TestPolicyIsReloaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := logTo(t, s, "text")
-	s.policyInterval = 5 * time.Millisecond
+	s.reloadInterval = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); s.watchPolicy(ctx) }()
+	go func() { defer close(done); s.reload(ctx, s.watched[0]) }()
 	defer func() { cancel(); <-done }()
 
 	masks := func() bool {
@@ -190,7 +190,7 @@ func TestPolicyIsReloaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the new policy", func() bool { return s.metrics.PolicyReloads.Load() == 1 })
-	waitFor(t, "the change to be logged", func() bool { return strings.Contains(out.String(), "changed policy is now in use") })
+	waitFor(t, "the change to be logged", func() bool { return strings.Contains(out.String(), "now using the changed policy file") })
 	if masks() {
 		t.Error("the new policy isn't in effect")
 	}

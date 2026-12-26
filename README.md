@@ -49,7 +49,7 @@ vartio proxy --policy vartio-policy.yaml --upstream https://collector.example.co
 
 - [Get started](https://justcompile.github.io/vartio/docs/getting-started/)
 - [Audit your logs](https://justcompile.github.io/vartio/docs/audit/), with [cost estimates](https://justcompile.github.io/vartio/docs/audit/costs/) for common vendors
-- [Run the proxy](https://justcompile.github.io/vartio/docs/proxy/): [containers and Kubernetes](https://justcompile.github.io/vartio/docs/proxy/containers/), [delivery and retries](https://justcompile.github.io/vartio/docs/proxy/delivery/), [operations](https://justcompile.github.io/vartio/docs/proxy/operations/), and [API keys and hashing](https://justcompile.github.io/vartio/docs/proxy/keys/)
+- [Run the proxy](https://justcompile.github.io/vartio/docs/proxy/): [containers and Kubernetes](https://justcompile.github.io/vartio/docs/proxy/containers/), [TLS and authentication](https://justcompile.github.io/vartio/docs/proxy/security/), [delivery and retries](https://justcompile.github.io/vartio/docs/proxy/delivery/), [operations](https://justcompile.github.io/vartio/docs/proxy/operations/), and [API keys and hashing](https://justcompile.github.io/vartio/docs/proxy/keys/)
 - [Write policies](https://justcompile.github.io/vartio/docs/policies/)
 - [What gets detected](https://justcompile.github.io/vartio/docs/detection/), and its limits
 - [Reference](https://justcompile.github.io/vartio/docs/reference/) for every command, setting, and metric

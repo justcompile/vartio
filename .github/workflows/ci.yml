@@ -330,12 +330,16 @@ jobs:
         run: |
           kubectl create namespace proxy
           kubectl -n proxy create configmap policy --from-file=policy.yaml=k8s-policy.yaml
-          kubectl -n proxy create secret generic headers --from-literal=VARTIO_HEADERS='Api-Key=example'
+          # Both proxies need this token, so logs only get through if the first one sends it on as well
+          token=ci-example-token
+          kubectl -n proxy create secret generic access --from-literal=VARTIO_HEADERS="Authorization=Bearer $token" --from-literal=VARTIO_CLIENT_TOKENS="$token"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=proxy -keyout proxy.key -out proxy.crt
+          kubectl -n proxy create secret tls tls --cert=proxy.crt --key=proxy.key
 
           for name in upstream proxy; do
             args='["proxy", "--dry-run"]'
             if [ "$name" = proxy ]; then
-              args='["proxy", "--policy=/etc/vartio/policy.yaml", "--upstream=http://upstream:4318/v1/logs", "--log-format=json", "--shutdown-delay=2s"]'
+              args='["proxy", "--policy=/etc/vartio/policy.yaml", "--upstream=http://upstream:4318/v1/logs", "--log-format=json", "--shutdown-delay=2s", "--tls-cert-file=/etc/vartio-tls/tls.crt", "--tls-key-file=/etc/vartio-tls/tls.key"]'
             fi
             cat <<EOF | kubectl -n proxy apply -f -
           apiVersion: apps/v1
@@ -359,7 +363,7 @@ jobs:
                     imagePullPolicy: Never
                     args: $args
                     envFrom:
-                      - secretRef: {name: headers}
+                      - secretRef: {name: access}
                     readinessProbe:
                       httpGet: {path: /readyz, port: 9090}
                       periodSeconds: 1
@@ -373,9 +377,12 @@ jobs:
                       capabilities: {drop: [ALL]}
                     volumeMounts:
                       - {name: policy, mountPath: /etc/vartio}
+                      - {name: tls, mountPath: /etc/vartio-tls, readOnly: true}
                 volumes:
                   - name: policy
                     configMap: {name: policy}
+                  - name: tls
+                    secret: {secretName: tls}
           ---
           apiVersion: v1
           kind: Service
@@ -393,16 +400,19 @@ jobs:
           # A connection made before Kubernetes has finished setting up a service can hang for minutes, while a new one
           # works, so the client first keeps trying until each address answers.
           kubectl -n proxy run client --image=busybox:1.36 --restart=Never --command -- sh -c '
-            for address in proxy:4318 proxy:9090 upstream:4318 upstream:9090; do
-              until timeout 2 wget -q -O /dev/null "http://$address/readyz"; do sleep 0.5; done
+            for address in https://proxy:4318 http://proxy:9090 http://upstream:4318 http://upstream:9090; do
+              until timeout 2 wget -q --no-check-certificate -O /dev/null "$address/readyz"; do sleep 0.5; done
             done
             for i in $(seq 100); do echo "{\"message\":\"customer$i@nordiccorp.fi HETU 131052-308T IBAN FI2112345600000785\"}"; done > /tmp/logs
-            wget -q -O- --header "Content-Type: application/x-ndjson" --post-file /tmp/logs http://proxy:4318/v1/logs
+            send() { wget -q -O- --no-check-certificate --header "Content-Type: application/x-ndjson" --post-file /tmp/logs "$@" https://proxy:4318/v1/logs; }
+            if send; then echo "The proxy took logs without a token"; exit 1; fi
+            send --header "Authorization: Bearer '"$token"'"
             wget -q -O- http://proxy:9090/metrics | sed "s/^/proxy /"
             wget -q -O- http://upstream:9090/metrics | sed "s/^/upstream /"'
           kubectl -n proxy wait pod/client --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s
           kubectl -n proxy logs client > image-metrics.txt
 
+          grep "^proxy vartio_proxy_auth_failures_total 1$" image-metrics.txt
           grep "^proxy vartio_proxy_events_forwarded_total 100$" image-metrics.txt
           grep '^proxy vartio_proxy_pii_scrubbed_total{type="hetu"} 100$' image-metrics.txt
           grep "^upstream vartio_proxy_events_received_total 100$" image-metrics.txt

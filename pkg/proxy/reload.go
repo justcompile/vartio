@@ -6,14 +6,16 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/justcompile/vartio/pkg/engine"
 )
 
-// policyCheckInterval is how often the policy file is read. Reading it works everywhere, including for Kubernetes
-// ConfigMaps, which are updated by swapping links that file watchers tend to miss.
-const policyCheckInterval = 5 * time.Second
+// reloadInterval is how often files are checked for changes. Reading them works everywhere, including for Kubernetes
+// ConfigMaps and Secrets, which are updated by swapping links that file watchers tend to miss.
+const reloadInterval = 5 * time.Second
 
 // activePolicy is the policy in use. It's replaced as a whole, so every batch sees one policy from start to end.
 type activePolicy struct {
@@ -29,23 +31,53 @@ func compilePolicy(p engine.Policy) (*activePolicy, error) {
 	return &activePolicy{rules: rules, uncovered: p.UncoveredPIITypes()}, nil
 }
 
-type policyFile [sha256.Size]byte
+type fingerprint [sha256.Size]byte
 
-// readPolicyFile returns the file and a fingerprint of it, which is zero if it can't be read.
-func readPolicyFile(path string) ([]byte, policyFile, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, policyFile{}, fmt.Errorf("read policy file: %w", err)
+// readFiles returns the files and one fingerprint for all of them, which is zero if any can't be read.
+func readFiles(paths []string) ([][]byte, fingerprint, error) {
+	files := make([][]byte, len(paths))
+	sums := make([]byte, 0, len(paths)*sha256.Size)
+	for i, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fingerprint{}, err
+		}
+		sum := sha256.Sum256(raw)
+		files[i], sums = raw, append(sums, sum[:]...)
 	}
-	return raw, sha256.Sum256(raw), nil
+	return files, sha256.Sum256(sums), nil
 }
 
-// watchPolicy puts changes to the policy file into effect until ctx ends. If the new policy can't be used, the current
-// one stays.
-func (s *Server) watchPolicy(ctx context.Context) {
-	inUse := s.policyFile
-	seen, handled := inUse, inUse
-	tick := time.NewTicker(s.policyInterval)
+// watchedFiles are files that belong together and take effect without a restart when they change.
+type watchedFiles struct {
+	name     string // What they hold, for messages
+	paths    []string
+	use      func(files [][]byte) error // Puts them into effect, or changes nothing and says why it can't
+	inUse    fingerprint
+	outdated *atomic.Int64 // Set to 1 while the files can't be used
+
+	reloads, failures *atomic.Int64 // Optional
+}
+
+// watch loads the files now, and again whenever they change once Run has started.
+func (s *Server) watch(w watchedFiles) error {
+	files, print, err := readFiles(w.paths)
+	if err != nil {
+		return fmt.Errorf("read %s file: %w", w.name, err)
+	}
+	if err := w.use(files); err != nil {
+		return fmt.Errorf("%s file %q: %w", w.name, strings.Join(w.paths, ", "), err)
+	}
+	w.inUse = print
+	s.watched = append(s.watched, w)
+	return nil
+}
+
+// reload puts changes to the files into effect until ctx ends. If the changed ones can't be used, the current ones stay.
+func (s *Server) reload(ctx context.Context, w watchedFiles) {
+	seen, handled := w.inUse, w.inUse
+	paths := strings.Join(w.paths, ", ")
+	tick := time.NewTicker(s.reloadInterval)
 	defer tick.Stop()
 	for {
 		select {
@@ -53,39 +85,43 @@ func (s *Server) watchPolicy(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
-		raw, file, err := readPolicyFile(s.opts.PolicyPath)
-		if file != seen {
-			seen = file // It may still be being written, so wait until it's the same twice
+		files, print, err := readFiles(w.paths)
+		if print != seen {
+			seen = print // They may still be being written, so wait until they're the same twice
 			continue
 		}
-		if file == handled {
+		if print == handled {
 			continue
 		}
-		handled = file
-		msg := "policy file is back to the policy in use"
-		if file != inUse {
+		handled = print
+		msg := w.name + " file is back to the one in use"
+		if print != w.inUse {
 			if err == nil {
-				err = s.replacePolicy(raw)
+				err = w.use(files)
 			}
 			if err != nil {
-				s.metrics.PolicyReloadFailures.Add(1)
-				s.metrics.PolicyOutdated.Store(1)
-				s.log.Error("can't use the changed policy; keeping the current one", "file", s.opts.PolicyPath, "error", err)
+				if w.failures != nil {
+					w.failures.Add(1)
+				}
+				w.outdated.Store(1)
+				s.log.Error("can't use the changed "+w.name+" file; keeping the current one", "file", paths, "error", err)
 				continue
 			}
-			inUse = file
-			msg = "changed policy is now in use"
-			s.metrics.PolicyReloads.Add(1)
+			w.inUse = print
+			msg = "now using the changed " + w.name + " file"
+			if w.reloads != nil {
+				w.reloads.Add(1)
+			}
 		}
-		s.metrics.PolicyOutdated.Store(0)
-		s.log.Info(msg, "file", s.opts.PolicyPath)
+		w.outdated.Store(0)
+		s.log.Info(msg, "file", paths)
 	}
 }
 
-// replacePolicy switches to the policy in raw. It refuses one that no longer covers a PII type, because a file that was
+// usePolicy switches to the policy in a file. It refuses one that no longer covers a PII type, because a file that was
 // cut short is often still valid and would let personal data through.
-func (s *Server) replacePolicy(raw []byte) error {
-	p, err := engine.ParsePolicy(raw)
+func (s *Server) usePolicy(files [][]byte) error {
+	p, err := engine.ParsePolicy(files[0])
 	if err != nil {
 		return err
 	}
@@ -93,10 +129,11 @@ func (s *Server) replacePolicy(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	current := s.policy.Load()
-	for _, t := range next.uncovered {
-		if !slices.Contains(current.uncovered, t) {
-			return fmt.Errorf("it has no rule for %s, which is masked now (use action: allow to stop masking it)", t)
+	if current := s.policy.Load(); current != nil {
+		for _, t := range next.uncovered {
+			if !slices.Contains(current.uncovered, t) {
+				return fmt.Errorf("it has no rule for %s, which is masked now (use action: allow to stop masking it)", t)
+			}
 		}
 	}
 	s.policy.Store(next)

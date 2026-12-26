@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +45,13 @@ type Options struct {
 	LogOutput       io.Writer         // Where the proxy writes its own log (default stderr)
 	ShutdownDelay   time.Duration     // How long to keep taking requests after /readyz starts to fail (default 0)
 	ShutdownTimeout time.Duration     // How long requests in progress may take to finish on shutdown (default 25s)
+
+	// How clients connect. These don't apply to MetricsAddr.
+	TLSCertFile      string // Certificate for incoming connections, with any intermediate ones ("" for no TLS)
+	TLSKeyFile       string // Its private key
+	ClientCAFile     string // Authorities that must have signed clients' certificates ("" to not ask for one)
+	ClientTokensFile string // Tokens that clients may use, one per line
+	ClientTokens     string // The same, used if ClientTokensFile is empty ("" to not ask for one)
 }
 
 type Server struct {
@@ -52,10 +60,13 @@ type Server struct {
 	metrics    *Metrics
 	httpClient *http.Client
 
-	policy         atomic.Pointer[activePolicy]
-	policyFile     policyFile // What the policy was loaded from at startup
-	policyInterval time.Duration
-	stopping       atomic.Bool
+	policy   atomic.Pointer[activePolicy]
+	tls      atomic.Pointer[tls.Config]   // nil if TLS is off
+	tokens   atomic.Pointer[clientTokens] // nil if clients don't need one
+	stopping atomic.Bool
+
+	watched        []watchedFiles
+	reloadInterval time.Duration
 
 	inFlight    budget
 	cpus        chan struct{} // Holds one entry per batch being processed
@@ -94,23 +105,6 @@ func NewServer(opts Options) (*Server, error) {
 		return nil, err
 	}
 
-	policy := engine.DefaultPolicy()
-	var file policyFile
-	opts.PolicyPath = strings.TrimSpace(opts.PolicyPath)
-	if opts.PolicyPath != "" {
-		var raw []byte
-		if raw, file, err = readPolicyFile(opts.PolicyPath); err != nil {
-			return nil, err
-		}
-		if policy, err = engine.ParsePolicy(raw); err != nil {
-			return nil, fmt.Errorf("policy file %q: %w", opts.PolicyPath, err)
-		}
-	}
-	active, err := compilePolicy(policy)
-	if err != nil {
-		return nil, err
-	}
-
 	if len(opts.HashKey) > 0 {
 		if err := engine.SetHashKey(opts.HashKey); err != nil {
 			return nil, err
@@ -123,17 +117,73 @@ func NewServer(opts Options) (*Server, error) {
 		metrics:    NewMetrics(),
 		httpClient: newUpstreamClient(opts.UpstreamTimeout),
 
-		policyFile:     file,
-		policyInterval: policyCheckInterval,
+		reloadInterval: reloadInterval,
 
 		inFlight:    budget{max: maxInFlight},
 		cpus:        make(chan struct{}, runtime.GOMAXPROCS(0)),
 		readTimeout: requestReadTimeout,
 	}
-	s.policy.Store(active)
+	if err := s.loadFiles(); err != nil {
+		return nil, err
+	}
+	log.tlsErrors = &s.metrics.TLSErrors
 	s.metrics.gauge("in_flight_bytes", "Log data held by requests in progress.", s.inFlight.used.Load)
 	s.metrics.gauge("in_flight_limit_bytes", "Requests are refused above this much data in progress.", func() int64 { return s.inFlight.max })
 	return s, nil
+}
+
+// loadFiles loads the policy and what's needed to check clients.
+func (s *Server) loadFiles() error {
+	m, o := s.metrics, &s.opts
+	for _, path := range []*string{&o.PolicyPath, &o.TLSCertFile, &o.TLSKeyFile, &o.ClientCAFile, &o.ClientTokensFile} {
+		*path = strings.TrimSpace(*path)
+	}
+
+	if o.PolicyPath == "" {
+		active, err := compilePolicy(engine.DefaultPolicy())
+		if err != nil {
+			return err
+		}
+		s.policy.Store(active)
+	} else if err := s.watch(watchedFiles{
+		name: "policy", paths: []string{o.PolicyPath}, use: s.usePolicy,
+		outdated: &m.PolicyOutdated, reloads: &m.PolicyReloads, failures: &m.PolicyReloadFailures,
+	}); err != nil {
+		return err
+	}
+
+	switch {
+	case (o.TLSCertFile == "") != (o.TLSKeyFile == ""):
+		return errors.New("--tls-cert-file and --tls-key-file must be used together")
+	case o.ClientCAFile != "" && o.TLSCertFile == "":
+		return errors.New("--client-ca-file needs --tls-cert-file and --tls-key-file, as client certificates are part of TLS")
+	case o.TLSCertFile != "":
+		paths := []string{o.TLSCertFile, o.TLSKeyFile}
+		if o.ClientCAFile != "" {
+			paths = append(paths, o.ClientCAFile)
+		}
+		if err := s.watch(watchedFiles{name: "TLS certificate", paths: paths, use: s.useTLS, outdated: &m.TLSOutdated}); err != nil {
+			return err
+		}
+		m.gauge("tls_certificate_expiry_timestamp_seconds", "When the certificate for incoming connections expires. Only there if TLS is on.", m.certExpiry.Load)
+	}
+
+	useTokens := func(files [][]byte) error {
+		tokens, err := parseClientTokens(files[0])
+		if err == nil {
+			s.tokens.Store(&tokens)
+		}
+		return err
+	}
+	if o.ClientTokensFile != "" {
+		return s.watch(watchedFiles{name: "client tokens", paths: []string{o.ClientTokensFile}, use: useTokens, outdated: &m.TokensOutdated})
+	}
+	if o.ClientTokens != "" {
+		if err := useTokens([][]byte{[]byte(o.ClientTokens)}); err != nil {
+			return fmt.Errorf("VARTIO_CLIENT_TOKENS: %w", err)
+		}
+	}
+	return nil
 }
 
 // upstreamHost checks an upstream address and returns its scheme and host. The rest may hold an API key, so it's left
@@ -161,10 +211,11 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	httpSrv := s.log.newServer(s.newIngestMux())
+	httpSrv.TLSConfig = s.tlsConfig("h2", "http/1.1")
 
 	errCh := make(chan error, 3)
 	go func() {
-		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serve(httpSrv, httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
@@ -178,7 +229,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		grpcSrv = s.newGRPCServer()
 		go func() {
-			if err := grpcSrv.Serve(grpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := serve(grpcSrv, grpcLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -203,8 +254,8 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	s.logStart(httpLn.Addr().String())
-	if s.opts.PolicyPath != "" {
-		go s.watchPolicy(ctx)
+	for _, w := range s.watched {
+		go s.reload(ctx, w)
 	}
 
 	select {
@@ -239,7 +290,9 @@ func (s *Server) logStart(httpAddr string) {
 	if policy == "" {
 		policy = "default"
 	}
-	s.log.Info("proxy started", append(attrs, "policy", policy, "max_in_flight_bytes", s.inFlight.max)...)
+	s.log.Info("proxy started", append(attrs, "policy", policy, "max_in_flight_bytes", s.inFlight.max,
+		"tls", s.tls.Load() != nil, "client_auth", s.accessMethod())...)
+	s.warnAboutAccess()
 
 	if missing := s.policy.Load().uncovered; len(missing) > 0 {
 		s.log.Warn("the policy has no rule for some personal data, so it passes through unmasked; add a rule, or action: allow to accept this", "types", missing)
@@ -303,13 +356,14 @@ func (s *Server) newMetricsMux() http.Handler {
 func (s *Server) newIngestMux() http.Handler {
 	mux := http.NewServeMux()
 	s.addProbes(mux)
-	mux.HandleFunc("/v1/logs", s.handleIngestHTTP)
+	ingest := s.requireToken(s.handleIngestHTTP)
+	mux.HandleFunc("/v1/logs", ingest)
 	for _, path := range []string{"/v1/traces", "/v1/metrics"} {
 		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, "vartio proxy only accepts logs; send traces and metrics straight to their own endpoint", http.StatusNotFound)
 		})
 	}
-	mux.HandleFunc("/", s.handleIngestHTTP)
+	mux.HandleFunc("/", ingest)
 	return mux
 }
 
