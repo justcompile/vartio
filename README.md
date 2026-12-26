@@ -72,6 +72,8 @@ The command and metrics pages are generated from the code. After changing a flag
 go test ./cmd ./pkg/proxy -run ReferenceIsCurrent -update
 ```
 
+Before a release, run the [Long Test](https://github.com/justcompile/vartio/actions/workflows/long-test.yml) workflow on GitHub. For up to five hours, it sends logs through the proxy from a real OpenTelemetry Collector while things go wrong, and checks that every log event is accounted for, nothing arrives unmasked, and memory stays level. To run a short one yourself, see [`test/longrun/main.go`](test/longrun/main.go).
+
 To preview the site, install [Hugo](https://gohugo.io/installation/) and run `hugo server --source docs`.
 
 ## License

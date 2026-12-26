@@ -1,0 +1,73 @@
+name: Long Test
+
+# Runs the proxy for hours behind a real OpenTelemetry Collector while things go wrong. Start it by hand before a release,
+# from the branch or tag to test. Changes to the test itself get a short run on their pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: How long to send logs
+        type: choice
+        options: [30m, 1h, 2h, 4h, 5h]
+        default: 4h
+  pull_request:
+    paths:
+      - test/longrun/**
+      - .github/workflows/long-test.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  long-test:
+    name: Long Test (${{ inputs.duration || '5m' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 345 # GitHub's own limit is 360
+    env:
+      DURATION: ${{ inputs.duration || '5m' }}
+      COLLECTOR_VERSION: 0.167.0
+      COLLECTOR_SHA256: d18d46290e760f6bdd3bed1a5d867e3431609532f429976d70082f37418872b8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fetch the OpenTelemetry Collector
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/collector.tar.gz" "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v$COLLECTOR_VERSION/otelcol-contrib_${COLLECTOR_VERSION}_linux_amd64.tar.gz"
+          echo "$COLLECTOR_SHA256  $RUNNER_TEMP/collector.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/collector.tar.gz" -C "$RUNNER_TEMP" otelcol-contrib
+
+      # Built the way releases are
+      - name: Build
+        run: |
+          CGO_ENABLED=0 go build -ldflags "-s -w" -o "$RUNNER_TEMP/vartio" .
+          go build -race -o "$RUNNER_TEMP/longrun" ./test/longrun
+
+      - name: Run the test
+        run: |
+          "$RUNNER_TEMP/longrun" --vartio "$RUNNER_TEMP/vartio" --collector "$RUNNER_TEMP/otelcol-contrib" \
+            --duration "$DURATION" --dir "$RUNNER_TEMP/results"
+
+      - name: Show the report
+        if: always()
+        run: cat "$RUNNER_TEMP/results/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report and logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: long-test-results
+          path: |
+            ${{ runner.temp }}/results/report.md
+            ${{ runner.temp }}/results/samples.csv
+            ${{ runner.temp }}/results/*.log
