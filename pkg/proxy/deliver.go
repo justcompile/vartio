@@ -218,13 +218,13 @@ func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType st
 		start := time.Now()
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			s.metrics.UpstreamTime.since(start)
+			observeSince(s.metrics.UpstreamTime, start)
 			lastErr = withoutURL(err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponse))
 		_ = resp.Body.Close()
-		s.metrics.UpstreamTime.since(start)
+		observeSince(s.metrics.UpstreamTime, start)
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return partialSuccess(resp.Header.Get("Content-Type"), body), nil
