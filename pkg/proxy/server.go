@@ -41,6 +41,7 @@ type Server struct {
 	opts       Options
 	rules      *engine.RuleEngine
 	metrics    *Metrics
+	uncovered  []engine.PIIType // PII types the policy has no rule for
 	httpClient *http.Client
 }
 
@@ -102,9 +103,10 @@ func NewServer(opts Options) (*Server, error) {
 	}
 
 	return &Server{
-		opts:    opts,
-		rules:   rules,
-		metrics: NewMetrics(),
+		opts:      opts,
+		rules:     rules,
+		uncovered: policy.UncoveredPIITypes(),
+		metrics:   NewMetrics(),
 		httpClient: &http.Client{
 			Timeout: opts.UpstreamTimeout,
 		},
@@ -181,6 +183,9 @@ func (s *Server) Run(ctx context.Context) error {
 	fmt.Fprintf(os.Stderr, "vartio proxy started (%s)\n  OTLP/HTTP: http://%s/v1/logs\n", mode, httpLn.Addr().String())
 	if grpcSrv != nil {
 		fmt.Fprintf(os.Stderr, "  OTLP/gRPC: grpc://%s\n", s.opts.ListenGRPC)
+	}
+	if len(s.uncovered) > 0 {
+		fmt.Fprintf(os.Stderr, "  warning: the policy has no rule for %v, so they pass through unmasked (add a rule, or action: allow to accept this)\n", s.uncovered)
 	}
 	if len(s.opts.HashKey) == 0 {
 		fmt.Fprintln(os.Stderr, "  warning: no hash key set; hashed PII won't match across restarts or replicas (see --hash-key-file)")

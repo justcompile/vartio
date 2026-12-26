@@ -410,3 +410,39 @@ func TestJSONScrubsNumericPIIAndKeepsLargeIntegers(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretFieldsAreRedacted(t *testing.T) {
+	rules, err := engine.CompileRuleEngine(engine.DefaultPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const in = `{"db":{"password":"hunter2","port":5432},"headers":{"Authorization":["Basic dXNlcjpwYXNz"]},"message":"GET /x?api_key=abc123","secret":{"name":"db"}}`
+	const want = `{"db":{"password":"[REDACTED_SECRET]","port":5432},"headers":{"Authorization":"[REDACTED_SECRET]"},"message":"GET /x?api_key=[REDACTED_SECRET]","secret":{"name":"db"}}`
+	metrics := NewMetrics()
+	out, _, _, err := ProcessJSONBatch([]byte(in), rules, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+	if n := metrics.PIICount(engine.PIISecret); n != 3 {
+		t.Errorf("counted %d secrets, want 3", n)
+	}
+
+	str := func(s string) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: s}}
+	}
+	req := otlpRequest("ok")
+	rec := req.ResourceLogs[0].ScopeLogs[0].LogRecords[0]
+	rec.Attributes = []*commonpb.KeyValue{
+		{Key: "http.request.header.authorization", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{
+			ArrayValue: &commonpb.ArrayValue{Values: []*commonpb.AnyValue{str("Bearer abc123def")}}}}},
+		{Key: "db", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_KvlistValue{
+			KvlistValue: &commonpb.KeyValueList{Values: []*commonpb.KeyValue{{Key: "password", Value: str("hunter2")}}}}}},
+	}
+	ProcessOTLPRequest(req, rules, NewMetrics())
+	if s := rec.String(); strings.Contains(s, "abc123def") || strings.Contains(s, "hunter2") {
+		t.Errorf("OTLP attributes leak secrets: %s", s)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,7 @@ const (
 	PIINOFodselsnummer PIIType = "no_fodselsnummer"
 	PIIIBAN            PIIType = "iban"
 	PIICreditCard      PIIType = "credit_card"
+	PIISecret          PIIType = "secret"
 )
 
 // OversizedPayloadBytes is the byte threshold above which a single log event is flagged as bloat.
@@ -43,6 +45,7 @@ func AllPIITypes() []PIIType {
 		PIINOFodselsnummer,
 		PIIIBAN,
 		PIICreditCard,
+		PIISecret,
 	}
 }
 
@@ -50,7 +53,7 @@ func AllPIITypes() []PIIType {
 // that should default to redaction rather than hashing.
 func IsHighSeverityPII(t PIIType) bool {
 	switch t {
-	case PIIHetu, PIIYTunnus, PIISEPersonnummer, PIINOFodselsnummer, PIIJWT, PIIIBAN, PIICreditCard:
+	case PIIHetu, PIIYTunnus, PIISEPersonnummer, PIINOFodselsnummer, PIIJWT, PIIIBAN, PIICreditCard, PIISecret:
 		return true
 	default:
 		return false
@@ -65,6 +68,8 @@ type EventResult struct {
 	Template    string
 	PIICounts   map[PIIType]int
 	Cleaned     map[string]any
+
+	secrets secretKind // Secret patterns triggered by any string, so the template gets the same masking
 }
 
 func (r *EventResult) addPII(t PIIType) {
@@ -86,8 +91,10 @@ const (
 	TrigDot
 	TrigColon
 	TrigIBANStart
-	TrigIBANEnd = TrigIBANStart + 5 // FI, SE, NO, DK, EE, DE
-	TrigHetuSepStart
+	TrigIBANEnd      = TrigIBANStart + 5     // FI, SE, NO, DK, EE, DE
+	TrigHetuSepStart = TrigIBANEnd + 1       // Spelled out: a bare name would repeat the expression above
+	TrigHetuSepEnd   = TrigHetuSepStart + 12 // -, +, A..F, Y..U
+	TrigSecretStart  = TrigHetuSepEnd + 1    // secretTriggers, to the end of the dictionary
 )
 
 var (
@@ -111,7 +118,7 @@ var (
 		[]byte("Y"), []byte("X"), []byte("W"), []byte("V"), []byte("U"),
 	}
 	// Shared across goroutines: always use MatchThreadSafe, as Match mutates the matcher and can miss PII when raced.
-	acMatcher = ahocorasick.NewMatcher(acDict)
+	acMatcher = ahocorasick.NewMatcher(append(acDict, stringsToBytes(secretTriggers)...))
 
 	// Compiled regexes (only invoked when Aho-Corasick or digit-count triggers hit)
 	emailRegex            = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
@@ -185,6 +192,14 @@ var (
 	// Official Finnish HETU modulo-31 lookup table
 	hetuCheckChars = "0123456789ABCDEFHJKLMNPRSTUVWXY"
 )
+
+func stringsToBytes(in []string) [][]byte {
+	out := make([][]byte, len(in))
+	for i, s := range in {
+		out[i] = []byte(s)
+	}
+	return out
+}
 
 func isValidEmailCandidate(candidate []byte) bool {
 	lastDot := bytes.LastIndexByte(candidate, '.')
@@ -484,9 +499,10 @@ func IsSafeKey(k string) bool {
 
 // ClassifySensitiveKey checks if key is a known sensitive field (e.g. email, client_ip, hetu) and returns its PIIType.
 func ClassifySensitiveKey(k, val string) (PIIType, bool) {
-	piiType, ok := sensitiveKeys[normalizeKey(k)]
+	normK := normalizeKey(k)
+	piiType, ok := sensitiveKeys[normK]
 	if !ok {
-		return "", false
+		return classifySecretField(normK, val)
 	}
 	if piiType == PIIIPv4 && strings.ContainsRune(val, ':') && isValidIPv6Token([]byte(val)) {
 		piiType = PIIIPv6
@@ -532,6 +548,12 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 			return string(raw)
 		}
 		return s
+	}
+
+	if kinds := secretKinds(hits, raw); kinds != 0 && !slices.Contains([]string{"", "allow", "none"}, actionFor(PIISecret)) {
+		raw = scrubSecrets(raw, kinds, func(m []byte) []byte {
+			return applyPIIReplacement(m, PIISecret, redactedSecret, actionFor, res)
+		})
 	}
 
 	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
@@ -596,7 +618,7 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 					return m
 				})
 			}
-		case id >= TrigHetuSepStart && !checkedNordicSep && digits >= 8:
+		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep && digits >= 8:
 			checkedNordicSep = true
 			if actionFor(PIIHetu) != "" && actionFor(PIIHetu) != "allow" {
 				raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
@@ -734,7 +756,7 @@ func inspectLogEvent(fields map[string]any, buildCleaned bool) EventResult {
 	if res.Keep && buildCleaned {
 		res.Cleaned = cleaned
 	}
-	res.Template = extractTemplate(fields)
+	res.Template = extractTemplate(fields, res.secrets)
 	return res
 }
 
@@ -819,6 +841,19 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			continue
 		}
 
+		if isSecretKey(normK) {
+			// An object is searched field by field instead: {"secret": {"name": ..., "value": ...}}
+			if _, isMap := v.(map[string]any); !isMap {
+				if piiType, ok := classifySecretField(normK, ValueText(v)); ok {
+					res.addPII(piiType)
+					if buildCleaned {
+						out[k] = "[REDACTED_" + strings.ToUpper(string(piiType)) + "]"
+					}
+					continue
+				}
+			}
+		}
+
 		scrubbed := inspectValue(v, res, buildCleaned)
 		if buildCleaned {
 			out[k] = scrubbed
@@ -873,6 +908,14 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 			}
 		}
 		return s
+	}
+
+	if kinds := secretKinds(hits, raw); kinds != 0 {
+		res.secrets |= kinds
+		raw = scrubSecrets(raw, kinds, func([]byte) []byte {
+			res.addPII(PIISecret)
+			return []byte(redactedSecret)
+		})
 	}
 
 	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
@@ -941,7 +984,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 				return m
 			})
 
-		case id >= TrigHetuSepStart && !checkedNordicSep && digits >= 8:
+		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep && digits >= 8:
 			checkedNordicSep = true
 			raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 				if isValidFinnishHetu(m) {
@@ -1077,10 +1120,10 @@ func extractService(fields map[string]any) string {
 	return "unknown"
 }
 
-func extractTemplate(fields map[string]any) string {
+func extractTemplate(fields map[string]any, secrets secretKind) string {
 	for _, key := range []string{"message", "msg", "log"} {
 		if msg, ok := fields[key].(string); ok && msg != "" {
-			return normalizeTemplateTokens(msg)
+			return normalizeTemplateTokens(msg, secrets)
 		}
 	}
 	keys := make([]string, 0, len(fields))
@@ -1091,7 +1134,12 @@ func extractTemplate(fields map[string]any) string {
 	return "fields:" + strings.Join(keys, ",")
 }
 
-func normalizeTemplateTokens(msg string) string {
+// normalizeTemplateTokens replaces the variable parts of a message. secrets must include every pattern the
+// message triggers; extra ones only cost time.
+func normalizeTemplateTokens(msg string, secrets secretKind) string {
+	if secrets != 0 {
+		msg = string(scrubSecrets([]byte(msg), secrets, func([]byte) []byte { return []byte("<SECRET>") }))
+	}
 	var hasAt, hasDot, hasColon, hasSep, hasMultiSpace bool
 	digits := 0
 	prevSpace := false
@@ -1169,7 +1217,8 @@ func normalizeTemplateTokens(msg string) string {
 }
 
 func normalizeTemplate(msg string) string {
-	t := normalizeTemplateTokens(msg)
+	raw := []byte(msg)
+	t := normalizeTemplateTokens(msg, secretKinds(acMatcher.MatchThreadSafe(raw), raw))
 	if len(t) > 72 {
 		return t[:69] + "..."
 	}

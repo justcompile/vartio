@@ -324,6 +324,14 @@ func anyValueAsString(v *commonpb.AnyValue) string {
 		return engine.ValueText(val.DoubleValue)
 	case *commonpb.AnyValue_BoolValue:
 		return fmt.Sprintf("%t", val.BoolValue)
+	case *commonpb.AnyValue_BytesValue:
+		return string(val.BytesValue)
+	case *commonpb.AnyValue_ArrayValue: // e.g. http.request.header.authorization
+		parts := make([]string, 0, len(val.ArrayValue.GetValues()))
+		for _, elem := range val.ArrayValue.GetValues() {
+			parts = append(parts, anyValueAsString(elem))
+		}
+		return strings.Join(parts, ",")
 	default:
 		return ""
 	}
@@ -425,7 +433,8 @@ func scrubJSONMap(fields map[string]any, actionFn func(engine.PIIType) string, m
 		}
 
 		strVal := engine.ValueText(v)
-		if piiType, ok := engine.ClassifySensitiveKey(k, strVal); ok {
+		_, isMap := v.(map[string]any)
+		if piiType, ok := engine.ClassifySensitiveKey(k, strVal); ok && !(isMap && engine.IsSecretKey(k)) {
 			action := actionFn(piiType)
 			switch action {
 			case "", "allow", "none":

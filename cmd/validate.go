@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/justcompile/vartio/pkg/engine"
 	"github.com/spf13/cobra"
@@ -26,6 +27,9 @@ var validateCmd = &cobra.Command{
 		}
 		fmt.Printf("Policy %s is valid (%d drop/sample/keep rule(s), %d PII rule(s))\n",
 			policyPath, len(pol.DropPatterns), len(pol.PIIRules))
+		if missing := pol.UncoveredPIITypes(); len(missing) > 0 {
+			fmt.Fprintf(os.Stderr, "warning: no rule for %v, so they pass through unmasked (add a rule, or action: allow to accept this)\n", missing)
+		}
 		return nil
 	},
 }
