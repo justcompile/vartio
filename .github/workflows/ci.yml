@@ -5,14 +5,24 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call: # release.yml runs these tests before publishing
 
 permissions:
   contents: read
+
+# A new push to a pull request cancels its older run. Other runs get their own group, so they always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  LOGHUB_COMMIT: dd61d0952749ee7963bde24220d1be5ede023033 # Pinned so the test data, and its cache, only change on purpose
 
 jobs:
   test:
     name: Vet, Unit, Integration & CLI E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -37,8 +47,9 @@ jobs:
       - name: CLI Binary E2E Tests (race)
         run: go test -v -race ./cmd
 
-      - name: Benchmarks
-        run: go test -bench=. -benchmem -run=^$ ./pkg/engine
+      # Once each, to prove they still work: shared runners are too noisy for useful timings.
+      - name: Benchmarks (smoke test)
+        run: go test -bench=. -benchtime=1x -run=^$ ./pkg/engine
 
       - name: Build Binary
         run: go build -o vartio .
@@ -112,28 +123,32 @@ jobs:
           kill -TERM "$PROXY_PID"
           wait "$PROXY_PID" || true
 
-      - name: Wild Loghub Corpus Golden Manifest E2E (14k+ real-world lines)
+      - name: Cache Loghub corpus
+        id: loghub
+        uses: actions/cache@v6
+        with:
+          path: /tmp/loghub
+          key: loghub-${{ env.LOGHUB_COMMIT }}
+
+      - name: Download Loghub corpus
+        if: steps.loghub.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/loghub
-          BASE_URL="https://raw.githubusercontent.com/logpai/loghub/master"
-          for ds in \
-            "Apache/Apache_2k.log" \
-            "Linux/Linux_2k.log" \
-            "OpenStack/OpenStack_2k.log" \
-            "Spark/Spark_2k.log" \
-            "HDFS/HDFS_2k.log" \
-            "Proxifier/Proxifier_2k.log" \
-            "Zookeeper/Zookeeper_2k.log"; do
-            fname="$(basename "$ds")"
-            curl -fsSL --retry 5 --retry-all-errors "${BASE_URL}/${ds}" -o "/tmp/loghub/${fname}"
+          for ds in Apache Linux OpenStack Spark HDFS Proxifier Zookeeper; do
+            curl -fsSL --retry 5 --retry-all-errors \
+              "https://raw.githubusercontent.com/logpai/loghub/${LOGHUB_COMMIT}/${ds}/${ds}_2k.log" \
+              -o "/tmp/loghub/${ds}_2k.log"
           done
+
+      - name: Wild Loghub Corpus Golden Manifest E2E (14k+ real-world lines)
+        run: |
           wc -l /tmp/loghub/*.log
           VARTIO_WILD_LOG_DIR=/tmp/loghub go test -v -run TestWildCorpusBinaryE2E ./cmd
 
   k8s-e2e:
     name: Kubernetes High-Volume Live Stream E2E (kind)
     runs-on: ubuntu-latest
-    needs: test
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v7
