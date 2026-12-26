@@ -31,7 +31,7 @@ containers:
     image: ghcr.io/justcompile/vartio:{{< version >}}
     args: [proxy, --policy=/etc/vartio/policy.yaml, --upstream=https://collector.example.com/v1/logs, --log-format=json, --shutdown-delay=5s, --shutdown-timeout=20s]
     envFrom:
-      - secretRef: {name: vartio} # Holds VARTIO_HEADERS and VARTIO_HASH_KEY
+      - secretRef: {name: vartio} # Holds VARTIO_HEADERS, VARTIO_HASH_KEY and VARTIO_CLIENT_TOKENS
     readinessProbe:
       httpGet: {path: /readyz, port: 9090}
     livenessProbe:
@@ -53,7 +53,17 @@ volumes:
 
 Mount the ConfigMap as a folder, as above. With `subPath`, Kubernetes never updates the file, so policy changes wouldn't be picked up.
 
-See [Operations](operations.md) for how much memory to allow, and how the shutdown settings fit together.
+To encrypt incoming logs, mount a TLS secret, such as one that cert-manager keeps up to date, and add `--tls-cert-file=/etc/vartio-tls/tls.crt` and `--tls-key-file=/etc/vartio-tls/tls.key` to `args`:
+
+```yaml
+    volumeMounts:
+      - {name: tls, mountPath: /etc/vartio-tls, readOnly: true}
+volumes:
+  - name: tls
+    secret: {secretName: vartio-tls}
+```
+
+See [TLS and authentication](security.md) for how clients connect, and [Operations](operations.md) for how much memory to allow, and how the shutdown settings fit together.
 
 ## Check the image's signature
 

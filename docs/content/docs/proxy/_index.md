@@ -28,13 +28,14 @@ Without `--policy`, the proxy uses a default one that drops health checks, debug
 Then point your services' OTLP exporters at the proxy. It takes OTLP over HTTP (Protobuf or JSON) and gRPC, and plain JSON or NDJSON over HTTP.
 
 > [!WARNING]
-> Incoming logs have no TLS or authentication yet. Anyone who can reach the proxy can send logs through it, so only run it on a network you trust.
+> With the addresses above, any machine that can reach the proxy can send logs through it, unencrypted. Unless you trust the whole network, [turn on TLS and authentication](security.md).
 
 The proxy only takes logs. Traces and metrics sent to `/v1/traces` or `/v1/metrics` get a `404`, so point those exporters straight at your collector or vendor.
 
 ## Next steps
 
 - [Run it in a container](containers.md), with Docker or on Kubernetes.
+- [TLS and authentication](security.md): encrypt incoming logs, and choose who can send them.
 - [Delivery and retries](delivery.md): what happens when the upstream fails.
 - [Operations](operations.md): memory, health checks, monitoring, and changing the policy.
 - [API keys and hashing](keys.md): keep credentials out of command lines, and keep hashes stable.

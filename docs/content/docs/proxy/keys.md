@@ -1,6 +1,6 @@
 ---
 title: API keys and hashing
-weight: 4
+weight: 5
 description: Keep credentials safe, and keep hashed values stable
 ---
 

@@ -27,8 +27,10 @@ const grpcFrameHeader = 5 // One byte that says whether the message is compresse
 
 func (s *Server) newGRPCServer() *http.Server {
 	var protocols http.Protocols
-	protocols.SetUnencryptedHTTP2(true)
 	srv := s.log.newServer(http.HandlerFunc(s.handleGRPC))
+	srv.TLSConfig = s.tlsConfig("h2")
+	protocols.SetHTTP2(srv.TLSConfig != nil)
+	protocols.SetUnencryptedHTTP2(srv.TLSConfig == nil)
 	srv.Protocols = &protocols
 	srv.HTTP2 = &http.HTTP2Config{
 		SendPingTimeout: time.Minute, // Notice clients that have gone away
@@ -48,6 +50,10 @@ func (s *Server) handleGRPC(w http.ResponseWriter, r *http.Request) {
 			writeGRPC(w, nil, status.Error(codes.Internal, errCrashed.Error()))
 		}
 	}()
+	if !s.authorized(r) {
+		writeGRPC(w, nil, status.Error(codes.Unauthenticated, errUnauthorized.Error()))
+		return
+	}
 	if r.URL.Path != collectorlogspb.LogsService_Export_FullMethodName {
 		writeGRPC(w, nil, status.Errorf(codes.Unimplemented, "vartio proxy only accepts logs, not %s", r.URL.Path))
 		return

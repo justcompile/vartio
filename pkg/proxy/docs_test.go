@@ -1,17 +1,24 @@
 package proxy
 
 import (
+	"crypto/x509"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var update = flag.Bool("update", false, "rewrite the generated pages in docs/")
 
 func TestMetricsReferenceIsCurrent(t *testing.T) {
-	s, err := NewServer(Options{DryRun: true})
+	dir := t.TempDir()
+	opts := Options{DryRun: true, TLSCertFile: filepath.Join(dir, "crt"), TLSKeyFile: filepath.Join(dir, "key")} // TLS adds a metric
+	cert, key := newAuthority(t, "CA").issue(t, "proxy", x509.ExtKeyUsageServerAuth, time.Now().Add(time.Hour))
+	writeFiles(t, map[string][]byte{opts.TLSCertFile: cert, opts.TLSKeyFile: key})
+	s, err := NewServer(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
