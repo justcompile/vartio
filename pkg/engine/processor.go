@@ -81,6 +81,7 @@ func (r *EventResult) addPII(t PIIType) {
 
 const (
 	TrigHealthz = iota
+	TrigHealth
 	TrigReady
 	TrigReadyz
 	TrigLivez
@@ -100,19 +101,20 @@ const (
 var (
 	// Dictionary of fast byte-triggers for single-pass scanning
 	acDict = [][]byte{
-		[]byte("/healthz"), // 0: TrigHealthz
-		[]byte("/ready"),   // 1: TrigReady
-		[]byte("/readyz"),  // 2: TrigReadyz
-		[]byte("/livez"),   // 3: TrigLivez
-		[]byte("[DEBUG]"),  // 4: TrigDebugBracket
-		[]byte("[TRACE]"),  // 5: TrigTraceBracket
-		[]byte("@"),        // 6: TrigEmailAt
-		[]byte("eyJ"),      // 7: TrigJWT
-		[]byte("."),        // 8: TrigDot (IPv4)
-		[]byte(":"),        // 9: TrigColon (IPv6)
-		// 10..15: Nordic & EU IBAN prefixes
+		[]byte("/healthz"), // TrigHealthz
+		[]byte("/health"),  // TrigHealth
+		[]byte("/ready"),   // TrigReady
+		[]byte("/readyz"),  // TrigReadyz
+		[]byte("/livez"),   // TrigLivez
+		[]byte("[DEBUG]"),  // TrigDebugBracket
+		[]byte("[TRACE]"),  // TrigTraceBracket
+		[]byte("@"),        // TrigEmailAt
+		[]byte("eyJ"),      // TrigJWT
+		[]byte("."),        // TrigDot (IPv4)
+		[]byte(":"),        // TrigColon (IPv6)
+		// TrigIBANStart..TrigIBANEnd: Nordic & EU IBAN prefixes
 		[]byte("FI"), []byte("SE"), []byte("NO"), []byte("DK"), []byte("EE"), []byte("DE"),
-		// 16+: Finnish HETU century markers (-, +, A..F, Y..U), Y-tunnus (-), and Swedish Personnummer (-, +)
+		// TrigHetuSepStart..TrigHetuSepEnd: Finnish HETU century markers (-, +, A..F, Y..U), Y-tunnus (-), and Swedish Personnummer (-, +)
 		[]byte("-"), []byte("+"),
 		[]byte("A"), []byte("B"), []byte("C"), []byte("D"), []byte("E"), []byte("F"),
 		[]byte("Y"), []byte("X"), []byte("W"), []byte("V"), []byte("U"),
@@ -133,10 +135,11 @@ var (
 	// One branch per country length: a looser pattern swallows a following word ("... 7466 SEK") and then fails validation.
 	ibanRegex = regexp.MustCompile(`\b(?:NO\d{2}(?:\s?\d{4}){2}\s?\d{3}|(?:FI|DK)\d{2}(?:\s?\d{4}){3}\s?\d{2}|EE\d{2}(?:\s?\d{4}){4}|DE\d{2}(?:\s?\d{4}){4}\s?\d{2}|SE\d{2}(?:\s?\d{4}){5})\b`)
 
-	// Confirms a probe trigger is a whole path segment. "/ready" is also an ordinary word, so it must be the
-	// entire path: "/orders/ready" and "/ready-for-pickup" are business traffic, not probes.
+	// Confirms a probe trigger is a whole path segment. "/ready" and "/health" are also ordinary words, so they
+	// must be the entire path, give or take a usual prefix or suffix: "/orders/ready", "/ready-for-pickup" and
+	// "/products/health" are business traffic, not probes.
 	probePathRegex = regexp.MustCompile(`/(?:healthz|readyz|livez)(?:[^A-Za-z0-9_-]|$)` +
-		`|(?:^|[\s"'=(\[])(?:[a-z]+://[^\s/]+|[^\s"'=/]*[.:][^\s"'=/]*)?/ready/?(?:[^A-Za-z0-9_/%.-]|\.?(?:\s|$))`)
+		`|(?:^|[\s"'=(\[])(?:[a-z]+://[^\s/]+|[^\s"'=/]*[.:][^\s"'=/]*)?(?:/ready|(?:/api(?:/v\d+)?|/actuator)?/health(?:/(?:live|ready|liveness|readiness|startup))?)/?(?:[^A-Za-z0-9_/%.-]|\.?(?:\s|$))`)
 
 	// Template normalization regexes
 	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
@@ -497,7 +500,7 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
 	for _, id := range hits {
 		switch {
-		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
+		case id >= TrigHealthz && id <= TrigLivez:
 			if checkedProbe || !probePathRegex.MatchString(s) {
 				continue
 			}
@@ -699,30 +702,38 @@ func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
 	var statusCode int
 	var level string
 	var hasErr bool
+	var message string
 
 	for k, v := range fields {
-		switch normalizeKey(k) {
+		normK := normalizeKey(k)
+		if isLevelKey(normK) && v != nil {
+			level = mergeLevel(level, normalizeLevel(v))
+			continue
+		}
+		switch normK {
 		case "statuscode", "httpstatuscode", "httpresponsestatuscode", "status":
 			if code, ok := toInt(v); ok {
 				statusCode = code
-			}
-		case "level", "severity", "loglevel":
-			if s, ok := v.(string); ok {
-				level = strings.ToUpper(strings.TrimSpace(s))
 			}
 		case "error", "err", "exception":
 			if v != nil && ValueText(v) != "" {
 				hasErr = true
 			}
 		case "message", "msg", "log":
-			if s, ok := v.(string); ok && statusCode == 0 {
-				statusCode = inferHTTPStatusFromMessage(s)
+			if s, ok := v.(string); ok && message == "" {
+				message = s
 			}
 		}
 	}
 
 	if hasErr {
 		return true
+	}
+	if statusCode == 0 {
+		statusCode = inferHTTPStatusFromMessage(message)
+	}
+	if level == "" {
+		level = inferErrorLevel(message)
 	}
 	if level == "ERROR" || level == "FATAL" || level == "CRITICAL" {
 		return true
@@ -745,7 +756,7 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 	for k, v := range fields {
 		normK := normalizeKey(k)
 
-		if topLevel && (normK == "level" || normK == "severity" || normK == "loglevel") {
+		if topLevel && isLevelKey(normK) {
 			if lvl, ok := v.(string); ok {
 				if strings.EqualFold(lvl, "DEBUG") || strings.EqualFold(lvl, "TRACE") ||
 					strings.EqualFold(strings.TrimSpace(lvl), "DEBUG") || strings.EqualFold(strings.TrimSpace(lvl), "TRACE") {
@@ -865,7 +876,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 
 	for _, id := range hits {
 		switch {
-		case id == TrigHealthz || id == TrigReady || id == TrigReadyz || id == TrigLivez:
+		case id >= TrigHealthz && id <= TrigLivez:
 			if checkedProbe || !probePathRegex.MatchString(s) {
 				continue
 			}

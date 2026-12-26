@@ -360,10 +360,19 @@ func (e *RuleEngine) ShouldDropContext(ctx EvalContext) bool {
 
 	var normMsg string
 	normMsgComputed := false
+	levelChecked := false
 
 	for _, r := range e.dropRules {
 		if !e.matchesPatternOrClass(r, normClass, ctx.Message, &normMsg, &normMsgComputed) {
 			continue
+		}
+
+		// Only worked out once a rule is about to apply, since searching every message would be slow
+		if !levelChecked {
+			levelChecked = true
+			if ctx.Level == "" {
+				ctx.Level = inferErrorLevel(ctx.Message)
+			}
 		}
 
 		if r.whenProg != nil && !evalBoolProgram(r.whenProg, ctx) {
@@ -481,9 +490,8 @@ func (e *RuleEngine) ActionForPIIContext(ctx EvalContext, piiType PIIType) strin
 // error exceptions in drop rules always apply.
 func OTLPLevel(text string, number int32) string {
 	level := strings.ToUpper(strings.TrimSpace(text))
-	switch level {
-	case "ERROR", "FATAL", "CRITICAL":
-		return level
+	if known := errorLevels[level]; known != "" {
+		return known
 	}
 	switch {
 	case number >= 21 && number <= 24:
@@ -516,11 +524,12 @@ func BuildEvalContext(fields map[string]any, noiseClass string) EvalContext {
 	}
 
 	for k, v := range fields {
-		switch normalizeKey(k) {
-		case "level", "severity", "loglevel":
-			if s, ok := v.(string); ok {
-				ctx.Level = strings.ToUpper(strings.TrimSpace(s))
-			}
+		normK := normalizeKey(k)
+		if isLevelKey(normK) && v != nil {
+			ctx.Level = mergeLevel(ctx.Level, normalizeLevel(v))
+			continue
+		}
+		switch normK {
 		case "message", "msg", "log":
 			if s, ok := v.(string); ok && ctx.Message == "" {
 				ctx.Message = s
@@ -586,14 +595,15 @@ func toFloat64(v any) (float64, bool) {
 	}
 }
 
-var httpAccessStatusRegex = regexp.MustCompile(`(?:HTTP/\d\.\d[" ]+|/(?:healthz|readyz|ready|livez)\S*\s+)([1-5]\d{2})\b`)
+var httpAccessStatusRegex = regexp.MustCompile(`(?:HTTP/\d(?:\.\d)?[" ]+|/(?:healthz?|readyz?|livez)\S*\s+|(?i:\bstatus(?:_?code)?)\\?["']?\s*[=:]\s*\\?["']?)([1-5]\d{2})\b`)
 
 // inferHTTPStatusFromMessage extracts a 3-digit HTTP status code from common access-log lines
 // (e.g. "GET /healthz HTTP/1.1 503 Service Unavailable" -> 503) without allocating.
 func inferHTTPStatusFromMessage(msg string) int {
-	// Fast check: skip regex unless message contains an HTTP version or probe path
+	// Fast check: skip regex unless message contains an HTTP version, a status, or a probe path
 	if !strings.Contains(msg, "HTTP/") &&
-		!strings.Contains(msg, "/healthz") &&
+		!strings.Contains(msg, "tatus") &&
+		!strings.Contains(msg, "/health") &&
 		!strings.Contains(msg, "/ready") &&
 		!strings.Contains(msg, "/livez") {
 		return 0

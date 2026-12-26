@@ -290,11 +290,16 @@ func TestOnlyRealProbePathsAreNoise(t *testing.T) {
 		"GET /healthz 200", "GET /healthz", "GET /readyz/etcd 200", "GET /api/livez?verbose 200", `"GET /healthz" 200`,
 		"GET /ready 200", "GET /ready", "GET /ready/ HTTP/1.1", "GET /ready?full=1 200", "path=/ready status=200",
 		"GET http://10.0.0.1:8080/ready 200", "probe svc:8080/ready ok", `"/ready"`, "checked /ready.",
+		`INFO:     10.1.2.3:5000 - "GET /health HTTP/1.1" 200 OK`, "GET /health", "GET /health/ 200", "GET /health?full=1 200",
+		"GET /health/live 200", "GET /health/readiness 200", "GET /actuator/health 200", "GET /actuator/health/liveness 200",
+		"GET /api/health 200", "GET /api/v1/health 200", "GET http://10.0.0.1:8080/health 200",
 	}
 	business := []string{
 		"POST /orders/ready-for-pickup 200 order shipped", "GET /orders/ready 200", "GET /ready-for-pickup 200",
 		"GET /ready/123 200", "GET /ready_orders 200", "GET /readyish 200", "GET /ready.html 200",
 		"GET https://shop.fi/orders/ready 200", "GET /healthz-dashboard 200", "GET /livezone 200",
+		"GET /products/health 200", "GET /health/insurance 200", "GET /health-tips 200", "GET /healthy 200",
+		"GET https://shop.fi/category/health 200", "GET /health.html 200",
 	}
 	check := func(msg string, wantNoise bool) {
 		t.Helper()
