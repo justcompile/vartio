@@ -1,0 +1,42 @@
+name: Build docs site
+description: Builds the site in docs/ and checks every link within it, and from the README to it
+
+inputs:
+  version:
+    description: The vartio version that the pages describe
+    default: latest
+
+outputs:
+  path:
+    description: The folder holding the built site
+    value: ${{ steps.build.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Hugo and lychee
+      shell: bash
+      env:
+        HUGO_VERSION: 0.173.1
+        HUGO_SHA256: 0cc7262712d5e0da6a391c2d50d5aad54c49a7a42cb5e26c34a0ff7621eb3ab7
+        LYCHEE_VERSION: 0.24.2
+        LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+      run: |
+        mkdir "$RUNNER_TEMP/docs-tools" && cd "$RUNNER_TEMP/docs-tools"
+        curl -fsSL --retry 3 -o hugo.tar.gz "https://github.com/gohugoio/hugo/releases/download/v$HUGO_VERSION/hugo_${HUGO_VERSION}_linux-amd64.tar.gz"
+        curl -fsSL --retry 3 -o lychee.tar.gz "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/lychee-x86_64-unknown-linux-gnu.tar.gz"
+        printf '%s  %s\n' "$HUGO_SHA256" hugo.tar.gz "$LYCHEE_SHA256" lychee.tar.gz | sha256sum --check
+        tar -xzf hugo.tar.gz hugo
+        tar -xzf lychee.tar.gz
+        install "$(find . -name lychee -type f)" lychee-bin
+        mkdir bin && mv hugo bin/hugo && mv lychee-bin bin/lychee
+        echo "$PWD/bin" >> "$GITHUB_PATH"
+
+    - name: Build and check
+      id: build
+      shell: bash
+      env:
+        HUGO_PARAMS_VERSION: ${{ inputs.version }}
+      run: |
+        docs/build.sh "$RUNNER_TEMP/docs-site"
+        echo "path=$RUNNER_TEMP/docs-site/vartio" >> "$GITHUB_OUTPUT"

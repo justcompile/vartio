@@ -1,0 +1,50 @@
+name: Publish Docs
+
+# The site describes the latest release, so release.yml publishes it. Run this by hand to fix the pages between releases.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+
+jobs:
+  publish:
+    name: Publish Docs Site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write # Publish the site
+      id-token: write # Prove to GitHub Pages where the site comes from
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Choose the version to show
+        id: version
+        run: |
+          version=latest
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version=${GITHUB_REF_NAME#v}; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build and check the site
+        id: site
+        uses: ./.github/actions/docs
+        with:
+          version: ${{ steps.version.outputs.version }}
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ steps.site.outputs.path }}
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v5

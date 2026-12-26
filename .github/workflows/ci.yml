@@ -19,6 +19,17 @@ env:
   LOGHUB_COMMIT: dd61d0952749ee7963bde24220d1be5ede023033 # Pinned so the test data, and its cache, only change on purpose
 
 jobs:
+  docs:
+    name: Docs Site & Links
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build and check the site
+        uses: ./.github/actions/docs
+
   test:
     name: Vet, Unit, Integration & CLI E2E
     runs-on: ubuntu-latest

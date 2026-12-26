@@ -118,3 +118,13 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false # Only organisations have these
+
+  docs:
+    name: Docs
+    needs: goreleaser
+    if: ${{ !contains(github.ref_name, '-') }} # Pre-releases leave the site as it is
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml

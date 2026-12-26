@@ -1,0 +1,4 @@
+{{- /* The theme's own edit link doesn't work with Hugo 0.173 (github.com/imfing/hextra/issues/1092). */ -}}
+{{- if and .File .Parent (not .Params.generated) -}}
+<p style="margin-top: 3rem; font-size: 0.875rem"><a href="https://github.com/justcompile/vartio/edit/main/docs/content/{{ replace .File.Path "\\" "/" }}">Edit this page</a></p>
+{{- end -}}
