@@ -41,7 +41,7 @@ func TestTapHandlerOTLPAndNDJSON(t *testing.T) {
 						{
 							"severityText": "INFO",
 							"body": {"stringValue": "User mikko@example.fi verified HETU 131052-308T"},
-							"attributes": [{"key": "client_ip", "value": {"stringValue": "10.0.0.1"}}]
+							"attributes": [{"key": "client_ip", "value": {"stringValue": "81.2.69.142"}}]
 						},
 						{
 							"severityText": "DEBUG",

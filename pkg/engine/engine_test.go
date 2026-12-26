@@ -88,7 +88,7 @@ func TestProcessAndInspectLogEvent(t *testing.T) {
 		event := map[string]any{
 			"service":    "onboarding-api",
 			"latency_ms": float64(14),
-			"client_ip":  "192.168.1.45",
+			"client_ip":  "81.2.69.142",
 			"message":    "User mikko@example.fi (Y-tunnus 0112038-9) verified with HETU 131052-308T, modern 131052B308T, and order 123456-999X",
 			"auth": map[string]any{
 				"note": "Issued token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
@@ -222,7 +222,7 @@ func BenchmarkInspectLogEventClean(b *testing.B) {
 func BenchmarkInspectLogEventPII(b *testing.B) {
 	ev := map[string]any{
 		"service":   "onboarding",
-		"client_ip": "192.168.1.45",
+		"client_ip": "81.2.69.142",
 		"message":   "User mikko@example.fi verified HETU 131052-308T and IBAN FI2112345600000785",
 	}
 	b.ResetTimer()

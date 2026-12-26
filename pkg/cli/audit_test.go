@@ -19,7 +19,7 @@ func TestBuildAuditReport(t *testing.T) {
 		},
 		{
 			"service":   "onboarding-api",
-			"client_ip": "192.168.1.45",
+			"client_ip": "81.2.69.142",
 			"message":   "User mikko@example.fi verified with HETU 131052-308T",
 		},
 	}

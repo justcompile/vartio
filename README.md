@@ -246,6 +246,22 @@ Long IDs can look like card numbers, so a number must have a known card prefix, 
 
 About 3% of random 16-digit numbers still pass every check. They're masked, because a missed card is worse than a masked ID.
 
+#### IP addresses
+
+Public addresses are reported and hashed as `ipv4` or `ipv6`. Internal ones, such as private (`10.x`, `192.168.x`), loopback, link-local, and Kubernetes pod addresses, rarely identify anyone, so they're left alone and not reported. If yours do, for example on an office network, mask them with a rule:
+
+```yaml
+pii_rules:
+  - type: internal_ip
+    action: hash
+```
+
+If the policy already has an `internal_ip` rule, as exported ones do, change its action instead: the first matching rule wins.
+
+Browser and software versions such as `Chrome/120.0.6099.71` or `version=1.2.8.57` look like addresses and are skipped.
+
+Up to v0.0.2, internal addresses were covered by the `ipv4` and `ipv6` rules. Policies from those versions now leave them unmasked unless you add the rule above.
+
 Available expression variables: `service`, `level`, `message`, `class`, `status_code`, `latency_ms`, `error`, `env`, `trace_id`, `bytes`, and `fields["<key>"]`.
 
 ---

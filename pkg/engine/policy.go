@@ -105,6 +105,9 @@ func DefaultPolicy() Policy {
 		if IsHighSeverityPII(t) {
 			action = "redact"
 		}
+		if t == PIIInternalIP {
+			action = "allow" // Spelled out so that exported policies show where to change it
+		}
 		piiRules = append(piiRules, PIIRedactRule{
 			Type:   t,
 			Action: action,
@@ -141,7 +144,7 @@ func DefaultPolicy() Policy {
 func (p Policy) UncoveredPIITypes() []PIIType {
 	var out []PIIType
 	for _, t := range AllPIITypes() {
-		if !slices.ContainsFunc(p.PIIRules, func(r PIIRedactRule) bool { return r.Type == t }) {
+		if t != PIIInternalIP && !slices.ContainsFunc(p.PIIRules, func(r PIIRedactRule) bool { return r.Type == t }) {
 			out = append(out, t)
 		}
 	}
