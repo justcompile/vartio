@@ -565,7 +565,7 @@ func inspectLogEvent(fields map[string]any, buildCleaned bool) EventResult {
 	res := EventResult{
 		Keep:    true,
 		Bytes:   estimateMapJSONBytes(fields),
-		Service: extractService(fields),
+		Service: ExtractService(fields),
 	}
 
 	cleaned := inspectMap(fields, &res, true, buildCleaned)
@@ -592,7 +592,7 @@ func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
 	var statusCode int
 	var level string
 	var hasErr bool
-	var message string
+	message := extractMessage(fields)
 
 	for k, v := range fields {
 		normK := normalizeKey(k)
@@ -604,6 +604,8 @@ func isProtectedErrorEvent(fields map[string]any, noiseReason string) bool {
 		case "statuscode", "httpstatuscode", "httpresponsestatuscode", "status":
 			if code, ok := toInt(v); ok {
 				statusCode = code
+			} else if errLevel := statusLevel(v); errLevel != "" {
+				level = mergeLevel(level, errLevel)
 			}
 		case "error", "err", "exception":
 			if v != nil && ValueText(v) != "" {
@@ -938,20 +940,9 @@ func estimateValueJSONBytes(v any) int {
 	}
 }
 
-func extractService(fields map[string]any) string {
-	for _, key := range []string{"service", "service_name", "app", "application"} {
-		if v, ok := fields[key].(string); ok && v != "" {
-			return v
-		}
-	}
-	return "unknown"
-}
-
 func extractTemplate(fields map[string]any, secrets secretKind) string {
-	for _, key := range []string{"message", "msg", "log"} {
-		if msg, ok := fields[key].(string); ok && msg != "" {
-			return normalizeTemplateTokens(msg, secrets)
-		}
+	if msg := extractMessage(fields); msg != "" {
+		return normalizeTemplateTokens(msg, secrets)
 	}
 	keys := make([]string, 0, len(fields))
 	for k := range fields {
