@@ -3,6 +3,8 @@ package cmd
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -18,7 +20,7 @@ var proxyCmd = &cobra.Command{
 	Use:   "proxy",
 	Short: "Run the inline OTLP/JSON edge gateway to drop log bloat and scrub EU/Nordic PII in flight",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		hdrs, err := parseHeaderFlags(proxyHeaders)
+		hdrs, err := loadHeaders(proxyHeaders, viper.GetString("headers-file"), os.Getenv("VARTIO_HEADERS"))
 		if err != nil {
 			return err
 		}
@@ -39,6 +41,7 @@ var proxyCmd = &cobra.Command{
 			DryRun:          viper.GetBool("dry-run"),
 			HashKey:         hashKey,
 			UpstreamTimeout: viper.GetDuration("upstream-timeout"),
+			ShutdownTimeout: viper.GetDuration("shutdown-timeout"),
 		}
 
 		srv, err := proxy.NewServer(opts)
@@ -53,7 +56,8 @@ func init() {
 	rootCmd.AddCommand(proxyCmd)
 	proxyCmd.Flags().StringP("policy", "p", "", "Path to YAML gateway policy file (from --export-config; uses default rules if omitted)")
 	proxyCmd.Flags().StringP("upstream", "u", "", "Upstream HTTP log intake URL (e.g. http://otel-collector:4318/v1/logs)")
-	proxyCmd.Flags().StringArrayVarP(&proxyHeaders, "header", "H", nil, "Extra upstream HTTP header in 'Key=Value' format (repeatable)")
+	proxyCmd.Flags().StringArrayVarP(&proxyHeaders, "header", "H", nil, "Extra upstream HTTP header in 'Key=Value' format (repeatable; other users can see command lines, so use --headers-file for API keys)")
+	proxyCmd.Flags().String("headers-file", "", "File holding upstream HTTP headers, one 'Key=Value' per line (or set VARTIO_HEADERS)")
 	proxyCmd.Flags().String("listen-http", "127.0.0.1:4318", "Address to listen for OTLP/HTTP and JSON/NDJSON logs")
 	proxyCmd.Flags().String("listen-grpc", "127.0.0.1:4317", "Address to listen for OTLP/gRPC logs (set '0' to disable)")
 	proxyCmd.Flags().String("metrics-addr", "127.0.0.1:9090", "Address to serve Prometheus /metrics and /healthz (set '0' to disable)")
@@ -61,6 +65,7 @@ func init() {
 	proxyCmd.Flags().Bool("dry-run", false, "Filter and scrub traffic locally without forwarding to an upstream URL")
 	proxyCmd.Flags().String("hash-key-file", "", "File holding the secret key for hashed PII (or set VARTIO_HASH_KEY; random per run if neither is set)")
 	proxyCmd.Flags().Duration("upstream-timeout", 10*time.Second, "Timeout per upstream HTTP forwarding request")
+	proxyCmd.Flags().Duration("shutdown-timeout", proxy.DefaultShutdownTimeout, "How long requests in progress may take to finish on shutdown")
 }
 
 // loadHashKey reads the PII hash key from a file or, failing that, the environment value. There is no flag for
@@ -83,22 +88,45 @@ func loadHashKey(path, envKey string) ([]byte, error) {
 	return key, nil
 }
 
-func parseHeaderFlags(raw []string) (map[string]string, error) {
-	if len(raw) == 0 {
-		return nil, nil
+// loadHeaders merges upstream headers from the environment, a file with one per line, and --header flags. Later ones win.
+func loadHeaders(flags []string, path, env string) (map[string]string, error) {
+	out := map[string]string{}
+	if err := addHeaders(out, "VARTIO_HEADERS line", strings.Split(env, "\n")); err != nil {
+		return nil, err
 	}
-	out := make(map[string]string, len(raw))
-	for _, entry := range raw {
-		sep := strings.IndexAny(entry, "=:")
-		if sep <= 0 {
-			return nil, fmt.Errorf("invalid --header %q (expected 'Key=Value' or 'Key: Value')", entry)
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read headers file: %w", err)
 		}
-		k := strings.TrimSpace(entry[:sep])
-		v := strings.TrimSpace(entry[sep+1:])
-		if k == "" {
-			return nil, fmt.Errorf("invalid --header %q: empty header name", entry)
+		fromFile := map[string]string{}
+		if err := addHeaders(fromFile, "headers file line", strings.Split(string(raw), "\n")); err != nil {
+			return nil, err
 		}
-		out[k] = v
+		if len(fromFile) == 0 {
+			return nil, fmt.Errorf("headers file %q has no headers", path)
+		}
+		maps.Copy(out, fromFile)
+	}
+	if err := addHeaders(out, "--header", flags); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// addHeaders parses "Key=Value" or "Key: Value" entries into out, skipping blank ones and # comments. Errors give the
+// position instead of the text, as that may be an API key.
+func addHeaders(out map[string]string, source string, entries []string) error {
+	for i, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" || entry[0] == '#' {
+			continue
+		}
+		sep := strings.IndexAny(entry, "=:")
+		if sep < 0 || strings.TrimSpace(entry[:sep]) == "" {
+			return fmt.Errorf("invalid %s %d (expected 'Key=Value' or 'Key: Value')", source, i+1)
+		}
+		out[http.CanonicalHeaderKey(strings.TrimSpace(entry[:sep]))] = strings.TrimSpace(entry[sep+1:])
+	}
+	return nil
 }

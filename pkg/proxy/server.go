@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +26,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// DefaultShutdownTimeout fits inside the 30 seconds that Kubernetes gives a pod to stop.
+const DefaultShutdownTimeout = 25 * time.Second
+
 type Options struct {
 	ListenHTTP      string            // e.g. "127.0.0.1:4318"
 	ListenGRPC      string            // e.g. "127.0.0.1:4317" ("" to disable)
@@ -35,6 +40,7 @@ type Options struct {
 	DryRun          bool              // Process & scrub traffic locally without forwarding upstream
 	HashKey         []byte            // Secret for "hash" PII actions; random per process if empty
 	UpstreamTimeout time.Duration     // HTTP timeout per upstream request (default 10s)
+	ShutdownTimeout time.Duration     // How long requests in progress may take to finish on shutdown (default 25s)
 }
 
 type Server struct {
@@ -62,10 +68,11 @@ func (g *grpcProxyService) Export(ctx context.Context, req *collectorlogspb.Expo
 			return nil, status.Errorf(codes.Internal, "marshal scrubbed OTLP request: %v", err)
 		}
 	}
-	if err := g.srv.deliver(ctx, b); err != nil {
+	partial, err := g.srv.deliver(ctx, b)
+	if err != nil {
 		return nil, grpcError(ctx, err)
 	}
-	return &collectorlogspb.ExportLogsServiceResponse{}, nil
+	return &collectorlogspb.ExportLogsServiceResponse{PartialSuccess: partial}, nil
 }
 
 // NewServer validates Options, loads or defaults the GatewayPolicy, and prepares the proxy server.
@@ -76,8 +83,16 @@ func NewServer(opts Options) (*Server, error) {
 	if !opts.DryRun && strings.TrimSpace(opts.UpstreamURL) == "" {
 		return nil, errors.New("--upstream URL is required (or pass --dry-run to test locally without forwarding)")
 	}
+	if !opts.DryRun {
+		if _, err := upstreamHost(opts.UpstreamURL); err != nil {
+			return nil, err
+		}
+	}
 	if opts.UpstreamTimeout <= 0 {
 		opts.UpstreamTimeout = 10 * time.Second
+	}
+	if opts.ShutdownTimeout <= 0 {
+		opts.ShutdownTimeout = DefaultShutdownTimeout
 	}
 
 	var policy engine.Policy
@@ -103,14 +118,22 @@ func NewServer(opts Options) (*Server, error) {
 	}
 
 	return &Server{
-		opts:      opts,
-		rules:     rules,
-		uncovered: policy.UncoveredPIITypes(),
-		metrics:   NewMetrics(),
-		httpClient: &http.Client{
-			Timeout: opts.UpstreamTimeout,
-		},
+		opts:       opts,
+		rules:      rules,
+		uncovered:  policy.UncoveredPIITypes(),
+		metrics:    NewMetrics(),
+		httpClient: newUpstreamClient(opts.UpstreamTimeout),
 	}, nil
+}
+
+// upstreamHost checks an upstream address and returns its scheme and host. The rest may hold an API key, so it's left
+// out of messages.
+func upstreamHost(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Host == "" {
+		return "", errors.New("--upstream must be a full address, such as https://collector.example.com:4318/v1/logs")
+	}
+	return u.Scheme + "://" + u.Host, nil
 }
 
 func (s *Server) Metrics() *Metrics {
@@ -176,9 +199,10 @@ func (s *Server) Run(ctx context.Context) error {
 		}()
 	}
 
-	mode := fmt.Sprintf("forwarding -> %s", s.opts.UpstreamURL)
-	if s.opts.DryRun {
-		mode = "dry-run mode (no upstream forwarding)"
+	mode := "dry-run mode (no upstream forwarding)"
+	if !s.opts.DryRun {
+		host, _ := upstreamHost(s.opts.UpstreamURL)
+		mode = "forwarding -> " + host
 	}
 	fmt.Fprintf(os.Stderr, "vartio proxy started (%s)\n  OTLP/HTTP: http://%s/v1/logs\n", mode, httpLn.Addr().String())
 	if grpcSrv != nil {
@@ -200,27 +224,35 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = httpSrv.Shutdown(shutdownCtx)
-	if metricsSrv != nil {
-		_ = metricsSrv.Shutdown(shutdownCtx)
+	stopSignals() // A second Ctrl-C stops the proxy at once
+	if !s.drain(httpSrv, grpcSrv) {
+		fmt.Fprintf(os.Stderr, "warning: some requests didn't finish within %s and were cut off; clients should resend them\n", s.opts.ShutdownTimeout)
 	}
-	if grpcSrv != nil {
-		done := make(chan struct{})
-		go func() {
-			grpcSrv.GracefulStop()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-shutdownCtx.Done():
-			grpcSrv.Stop()
-		}
+	if metricsSrv != nil {
+		_ = metricsSrv.Close()
 	}
 
 	s.printShutdownSummary()
 	return nil
+}
+
+// drain stops taking new requests and waits for those in progress. It reports whether they all finished in time.
+func (s *Server) drain(httpSrv *http.Server, grpcSrv *grpc.Server) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ShutdownTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	if grpcSrv != nil {
+		wg.Go(grpcSrv.GracefulStop)
+		stop := context.AfterFunc(ctx, grpcSrv.Stop) // Makes GracefulStop return
+		defer stop()
+	}
+	err := httpSrv.Shutdown(ctx)
+	if err != nil {
+		_ = httpSrv.Close()
+	}
+	wg.Wait()
+	return err == nil && ctx.Err() == nil
 }
 
 func (s *Server) printShutdownSummary() {
@@ -257,6 +289,11 @@ func (s *Server) newIngestMux() http.Handler {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/v1/logs", s.handleIngestHTTP)
+	for _, path := range []string{"/v1/traces", "/v1/metrics"} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "vartio proxy only accepts logs; send traces and metrics straight to their own endpoint", http.StatusNotFound)
+		})
+	}
 	mux.HandleFunc("/", s.handleIngestHTTP)
 	return mux
 }
@@ -278,21 +315,27 @@ func (s *Server) handleIngestHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.deliver(r.Context(), b); err != nil {
+	partial, err := s.deliver(r.Context(), b)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
+	resp := &collectorlogspb.ExportLogsServiceResponse{PartialSuccess: partial}
 
 	if isProtobuf(r.Header.Get("Content-Type")) {
-		respBytes, _ := proto.Marshal(&collectorlogspb.ExportLogsServiceResponse{})
+		respBytes, _ := proto.Marshal(resp)
 		w.Header().Set("Content-Type", "application/x-protobuf")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(respBytes)
 		return
 	}
+	respBytes := []byte(`{"partialSuccess":{}}`)
+	if partial != nil {
+		respBytes, _ = protojson.Marshal(resp)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"partialSuccess":{}}`))
+	_, _ = w.Write(respBytes)
 }
 
 func isProtobuf(contentType string) bool {
