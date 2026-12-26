@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/justcompile/vartio/pkg/engine"
+	"github.com/prometheus/client_golang/prometheus/testutil/promlint"
 )
 
 // logBuffer collects a proxy's log.
@@ -249,9 +250,27 @@ func TestTimingMetrics(t *testing.T) {
 			t.Errorf("metrics don't have %q", want)
 		}
 	}
-	var h histogram
-	h.since(time.Now().Add(-time.Hour))
-	if h.buckets[len(bucketLimits)].Load() != 1 {
-		t.Error("an hour isn't in the last bucket")
+	if !strings.Contains(rec.Body.String(), "\ngo_build_info{") || !strings.Contains(rec.Body.String(), "\ngo_memstats_") {
+		t.Error("metrics don't cover the program itself")
+	}
+}
+
+func TestMetricsFollowPrometheusConventions(t *testing.T) {
+	s, err := NewServer(Options{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	families, err := s.metrics.registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	problems, err := promlint.NewWithMetricFamilies(families).Lint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range problems {
+		if strings.HasPrefix(p.Metric, metricPrefix) {
+			t.Errorf("%s: %s", p.Metric, p.Text)
+		}
 	}
 }

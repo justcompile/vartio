@@ -71,7 +71,7 @@ func (s *Server) process(ctx context.Context, f func() (batch, error)) (batch, e
 		return batch{}, ctx.Err()
 	}
 	defer func() { <-s.cpus }()
-	defer s.metrics.Processing.since(time.Now())
+	defer observeSince(s.metrics.Processing, time.Now())
 	return f()
 }
 

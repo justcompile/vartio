@@ -287,6 +287,8 @@ The proxy's own log covers startup, shutdown, policy changes, and problems. One 
 
 `vartio_proxy_processing_seconds` and `vartio_proxy_upstream_seconds` are histograms that show where time goes.
 
+The standard Go and process metrics are there too. `process_resident_memory_bytes` shows memory use, to compare with the container's limit, and `go_build_info` has the version.
+
 #### API keys
 
 `VARTIO_HEADERS` takes the same format as `--headers-file`, which suits a Kubernetes secret:

@@ -131,6 +131,8 @@ func NewServer(opts Options) (*Server, error) {
 		readTimeout: requestReadTimeout,
 	}
 	s.policy.Store(active)
+	s.metrics.gauge("in_flight_bytes", "Log data held by requests in progress.", s.inFlight.used.Load)
+	s.metrics.gauge("in_flight_limit_bytes", "Requests are refused above this much data in progress.", func() int64 { return s.inFlight.max })
 	return s, nil
 }
 
@@ -294,12 +296,7 @@ func (s *Server) addProbes(mux *http.ServeMux) {
 func (s *Server) newMetricsMux() http.Handler {
 	mux := http.NewServeMux()
 	s.addProbes(mux)
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		s.metrics.WritePrometheus(w)
-		fmt.Fprintf(w, "# HELP vartio_proxy_in_flight_bytes Log data held by requests in progress.\n# TYPE vartio_proxy_in_flight_bytes gauge\nvartio_proxy_in_flight_bytes %d\n", s.inFlight.used.Load())
-		fmt.Fprintf(w, "# HELP vartio_proxy_in_flight_limit_bytes Requests are refused above this much data in progress.\n# TYPE vartio_proxy_in_flight_limit_bytes gauge\nvartio_proxy_in_flight_limit_bytes %d\n", s.inFlight.max)
-	})
+	mux.Handle("/metrics", s.metrics.handler(s.log.Logger))
 	return mux
 }
 
