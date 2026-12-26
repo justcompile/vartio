@@ -43,8 +43,12 @@ func (s *Server) deliver(ctx context.Context, b batch) (*collectorlogspb.ExportL
 		if partial, err = s.forwardHTTP(ctx, payload, b.contentType); err != nil {
 			s.metrics.UpstreamErrors.Add(1)
 			s.metrics.EventsFailed.Add(int64(b.kept))
+			if ctx.Err() == nil { // Otherwise the client gave up, which says nothing about the upstream
+				s.log.upstreamFailed(err)
+			}
 			return nil, err
 		}
+		s.log.upstreamWorked()
 	}
 
 	rejected := int64(0)
@@ -53,6 +57,9 @@ func (s *Server) deliver(ctx context.Context, b batch) (*collectorlogspb.ExportL
 		partial.RejectedLogRecords = rejected
 	}
 	s.metrics.EventsFailed.Add(rejected)
+	if rejected > 0 {
+		s.log.repeated("upstream rejected some logs; the reason was passed on to the client", rejected)
+	}
 	s.metrics.EventsForwarded.Add(int64(b.kept) - rejected)
 	s.metrics.BytesForwarded.Add(int64(size))
 	if saved := b.received - size; saved > 0 {
@@ -208,13 +215,16 @@ func (s *Server) forwardHTTP(ctx context.Context, payload []byte, contentType st
 			req.Header.Set(k, v)
 		}
 
+		start := time.Now()
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
+			s.metrics.UpstreamTime.since(start)
 			lastErr = withoutURL(err)
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponse))
 		_ = resp.Body.Close()
+		s.metrics.UpstreamTime.since(start)
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return partialSuccess(resp.Header.Get("Content-Type"), body), nil

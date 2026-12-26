@@ -28,16 +28,13 @@ const grpcFrameHeader = 5 // One byte that says whether the message is compresse
 func (s *Server) newGRPCServer() *http.Server {
 	var protocols http.Protocols
 	protocols.SetUnencryptedHTTP2(true)
-	return &http.Server{
-		Handler:           http.HandlerFunc(s.handleGRPC),
-		Protocols:         &protocols,
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       idleTimeout,
-		HTTP2: &http.HTTP2Config{
-			SendPingTimeout: time.Minute, // Notice clients that have gone away
-			PingTimeout:     20 * time.Second,
-		},
+	srv := s.log.newServer(http.HandlerFunc(s.handleGRPC))
+	srv.Protocols = &protocols
+	srv.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: time.Minute, // Notice clients that have gone away
+		PingTimeout:     20 * time.Second,
 	}
+	return srv
 }
 
 func (s *Server) handleGRPC(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +74,7 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) (*collectorlogsp
 		if r.Context().Err() != nil {
 			return nil, status.FromContextError(r.Context().Err()).Err()
 		}
+		s.log.repeated(msgInvalid, 1)
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	partial, err := s.deliver(r.Context(), b)
@@ -113,15 +111,18 @@ func (s *Server) grpcReadError(r *http.Request, err error) error {
 	case isStatus:
 		return err
 	case errors.Is(err, errBusy):
-		s.metrics.RequestsRefused.Add(1)
+		s.refused()
 		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, os.ErrDeadlineExceeded):
+		s.log.repeated(msgStalled, 1)
 		return status.Error(codes.Unavailable, fmt.Sprintf("request took longer than %s to arrive", s.readTimeout))
 	case errors.Is(err, ingest.ErrBodyTooLarge):
+		s.log.repeated(msgInvalid, 1)
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case r.Context().Err() != nil:
 		return status.FromContextError(r.Context().Err()).Err()
 	}
+	s.log.repeated(msgInvalid, 1)
 	return status.Errorf(codes.InvalidArgument, "read request: %v", err)
 }
 

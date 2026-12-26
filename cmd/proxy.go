@@ -42,6 +42,8 @@ var proxyCmd = &cobra.Command{
 			HashKey:         hashKey,
 			UpstreamTimeout: viper.GetDuration("upstream-timeout"),
 			MaxInFlightMB:   viper.GetInt("max-in-flight-mb"),
+			LogFormat:       viper.GetString("log-format"),
+			ShutdownDelay:   viper.GetDuration("shutdown-delay"),
 			ShutdownTimeout: viper.GetDuration("shutdown-timeout"),
 		}
 
@@ -55,18 +57,20 @@ var proxyCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(proxyCmd)
-	proxyCmd.Flags().StringP("policy", "p", "", "Path to YAML gateway policy file (from --export-config; uses default rules if omitted)")
+	proxyCmd.Flags().StringP("policy", "p", "", "Path to YAML gateway policy file (from --export-config; reloaded when it changes; uses default rules if omitted)")
 	proxyCmd.Flags().StringP("upstream", "u", "", "Upstream HTTP log intake URL (e.g. http://otel-collector:4318/v1/logs)")
 	proxyCmd.Flags().StringArrayVarP(&proxyHeaders, "header", "H", nil, "Extra upstream HTTP header in 'Key=Value' format (repeatable; other users can see command lines, so use --headers-file for API keys)")
 	proxyCmd.Flags().String("headers-file", "", "File holding upstream HTTP headers, one 'Key=Value' per line (or set VARTIO_HEADERS)")
 	proxyCmd.Flags().String("listen-http", "127.0.0.1:4318", "Address to listen for OTLP/HTTP and JSON/NDJSON logs")
 	proxyCmd.Flags().String("listen-grpc", "127.0.0.1:4317", "Address to listen for OTLP/gRPC logs (set '0' to disable)")
-	proxyCmd.Flags().String("metrics-addr", "127.0.0.1:9090", "Address to serve Prometheus /metrics and /healthz (set '0' to disable)")
+	proxyCmd.Flags().String("metrics-addr", "127.0.0.1:9090", "Address to serve Prometheus /metrics, /healthz and /readyz (set '0' to disable)")
 	proxyCmd.Flags().Bool("gzip-upstream", true, "Gzip-compress upstream HTTP payloads >= 512 bytes")
 	proxyCmd.Flags().Bool("dry-run", false, "Filter and scrub traffic locally without forwarding to an upstream URL")
 	proxyCmd.Flags().String("hash-key-file", "", "File holding the secret key for hashed PII (or set VARTIO_HASH_KEY; random per run if neither is set)")
 	proxyCmd.Flags().Duration("upstream-timeout", 10*time.Second, "Timeout per upstream HTTP forwarding request")
 	proxyCmd.Flags().Int("max-in-flight-mb", proxy.DefaultMaxInFlightMB, "Log data that requests in progress may hold, in MiB; clients are told to retry above it")
+	proxyCmd.Flags().String("log-format", "text", "Format of the proxy's own log: 'text' or 'json'")
+	proxyCmd.Flags().Duration("shutdown-delay", 0, "How long to keep taking requests after /readyz starts to fail on shutdown")
 	proxyCmd.Flags().Duration("shutdown-timeout", proxy.DefaultShutdownTimeout, "How long requests in progress may take to finish on shutdown")
 }
 

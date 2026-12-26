@@ -3,7 +3,9 @@ package proxy
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/justcompile/vartio/pkg/engine"
 )
@@ -21,7 +23,15 @@ type Metrics struct {
 	UpstreamErrors   atomic.Int64
 	RequestsRefused  atomic.Int64
 	Crashes          atomic.Int64
-	piiScrubbed      map[engine.PIIType]*atomic.Int64
+
+	PolicyReloads        atomic.Int64
+	PolicyReloadFailures atomic.Int64
+	PolicyOutdated       atomic.Int64 // 1 while the policy file can't be used
+
+	Processing   histogram
+	UpstreamTime histogram
+
+	piiScrubbed map[engine.PIIType]*atomic.Int64
 }
 
 func NewMetrics() *Metrics {
@@ -57,6 +67,33 @@ func (m *Metrics) TotalPIIScrubbed() int64 {
 		sum += ctr.Load()
 	}
 	return sum
+}
+
+// bucketLimits are the upper bounds of the histogram buckets, in seconds.
+var bucketLimits = [...]float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+
+// histogram counts durations by size.
+type histogram struct {
+	buckets [len(bucketLimits) + 1]atomic.Int64 // The last one is for anything longer
+	nanos   atomic.Int64
+}
+
+func (h *histogram) since(start time.Time) {
+	d := time.Since(start)
+	i, _ := slices.BinarySearch(bucketLimits[:], d.Seconds())
+	h.buckets[i].Add(1)
+	h.nanos.Add(int64(d))
+}
+
+func (h *histogram) write(w io.Writer, name, help string) {
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s histogram\n", name, help, name)
+	total := int64(0)
+	for i, limit := range bucketLimits {
+		total += h.buckets[i].Load()
+		fmt.Fprintf(w, "%s_bucket{le=\"%g\"} %d\n", name, limit, total)
+	}
+	total += h.buckets[len(bucketLimits)].Load()
+	fmt.Fprintf(w, "%s_bucket{le=\"+Inf\"} %d\n%s_sum %g\n%s_count %d\n", name, total, name, time.Duration(h.nanos.Load()).Seconds(), name, total)
 }
 
 // WritePrometheus renders metrics in standard Prometheus text exposition format.
@@ -104,6 +141,21 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	fmt.Fprintf(w, "# HELP vartio_proxy_crashes_total Requests that failed because of a bug in the proxy.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_crashes_total counter\n")
 	fmt.Fprintf(w, "vartio_proxy_crashes_total %d\n", m.Crashes.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_policy_reloads_total Times a changed policy file was put into effect.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_policy_reloads_total counter\n")
+	fmt.Fprintf(w, "vartio_proxy_policy_reloads_total %d\n", m.PolicyReloads.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_policy_reload_failures_total Times a changed policy file couldn't be used.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_policy_reload_failures_total counter\n")
+	fmt.Fprintf(w, "vartio_proxy_policy_reload_failures_total %d\n", m.PolicyReloadFailures.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_policy_outdated 1 while the policy file can't be used and an earlier policy is in effect.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_policy_outdated gauge\n")
+	fmt.Fprintf(w, "vartio_proxy_policy_outdated %d\n", m.PolicyOutdated.Load())
+
+	m.Processing.write(w, "vartio_proxy_processing_seconds", "Time to decode, filter and scrub a batch, not counting any wait for a free CPU.")
+	m.UpstreamTime.write(w, "vartio_proxy_upstream_seconds", "Time the upstream took to answer each try at sending a batch, or to fail.")
 
 	fmt.Fprintf(w, "# HELP vartio_proxy_pii_scrubbed_total Total PII and secret tokens hashed or redacted.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_pii_scrubbed_total counter\n")

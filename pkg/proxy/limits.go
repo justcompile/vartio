@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
 	"runtime/debug"
 	"sync/atomic"
@@ -72,6 +71,7 @@ func (s *Server) process(ctx context.Context, f func() (batch, error)) (batch, e
 		return batch{}, ctx.Err()
 	}
 	defer func() { <-s.cpus }()
+	defer s.metrics.Processing.since(time.Now())
 	return f()
 }
 
@@ -83,7 +83,7 @@ func (s *Server) crashed(reason any) {
 	if err, ok := reason.(runtime.Error); ok {
 		text = err.Error()
 	}
-	fmt.Fprintf(os.Stderr, "error: request failed with a crash, please report it: %s\n%s\n", text, debug.Stack())
+	s.log.Error("request failed with a crash; please report it", "crash", text, "stack", string(debug.Stack()))
 }
 
 func maxInFlightBytes(mb int) (int64, error) {

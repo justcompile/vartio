@@ -18,9 +18,12 @@ var (
 		Use:     "vartio",
 		Short:   "Local-only telemetry log auditor for cost savings and EU/Nordic PII detection",
 		Version: buildVersion(),
+		// Execute prints errors itself.
+		SilenceErrors: true,
 		// PersistentPreRunE is called after flags are parsed but before the
 		// command's RunE function is called.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SilenceUsage = true // The flags were fine, so repeating them wouldn't explain a later error
 			return initializeConfig(cmd)
 		},
 	}
