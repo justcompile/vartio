@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -43,6 +44,24 @@ func newTestProxy(t *testing.T, handler http.HandlerFunc) (*Server, string) {
 	in := httptest.NewServer(s.newIngestMux())
 	t.Cleanup(in.Close)
 	return s, in.URL + "/v1/logs"
+}
+
+// exportGRPC sends req to s with the real gRPC client.
+func exportGRPC(t *testing.T, s *Server, req *collectorlogspb.ExportLogsServiceRequest, opts ...grpc.CallOption) (*collectorlogspb.ExportLogsServiceResponse, error) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := s.newGRPCServer()
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	return collectorlogspb.NewLogsServiceClient(conn).Export(context.Background(), req, opts...)
 }
 
 func post(t *testing.T, url string, body io.Reader) *http.Response {
@@ -86,7 +105,7 @@ func TestUpstreamFailuresTellClientsWhetherToRetry(t *testing.T) {
 				t.Error("Retry-After was not passed on")
 			}
 
-			_, err := (&grpcProxyService{srv: s}).Export(context.Background(), otlpRequest("a"))
+			_, err := exportGRPC(t, s, otlpRequest("a"))
 			if status.Code(err) != c.wantGRPC {
 				t.Errorf("gRPC: %v, want code %s", err, c.wantGRPC)
 			}
@@ -109,13 +128,12 @@ func TestUnreachableUpstreamIsRetryable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := &grpcProxyService{srv: s}
-	if _, err := svc.Export(context.Background(), otlpRequest("a")); status.Code(err) != codes.Unavailable {
+	if _, err := exportGRPC(t, s, otlpRequest("a")); status.Code(err) != codes.Unavailable {
 		t.Errorf("got %v, want Unavailable", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := svc.Export(ctx, otlpRequest("a")); status.Code(err) != codes.Canceled {
+	if err := grpcError(ctx, context.Canceled); status.Code(err) != codes.Canceled {
 		t.Errorf("got %v, want Canceled", err)
 	}
 }
@@ -169,7 +187,7 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "--upstream") || strings.Contains(string(body), "private") {
 			t.Errorf("HTTP %d: client got %d %q", code, resp.StatusCode, body)
 		}
-		if _, err := (&grpcProxyService{srv: s}).Export(context.Background(), otlpRequest("hi")); status.Code(err) != codes.Unavailable {
+		if _, err := exportGRPC(t, s, otlpRequest("hi")); status.Code(err) != codes.Unavailable {
 			t.Errorf("HTTP %d: gRPC client got %v", code, err)
 		}
 		if hits.Load() != 2 || s.metrics.EventsFailed.Load() != 2 || s.metrics.EventsForwarded.Load() != 0 {
@@ -196,7 +214,7 @@ func TestLogsRejectedByTheUpstreamAreReported(t *testing.T) {
 	})
 	req := otlpRequest("a", "b", "c")
 
-	resp, err := (&grpcProxyService{srv: s}).Export(context.Background(), proto.Clone(req).(*collectorlogspb.ExportLogsServiceRequest))
+	resp, err := exportGRPC(t, s, proto.Clone(req).(*collectorlogspb.ExportLogsServiceRequest))
 	if err != nil || !proto.Equal(resp, answer) {
 		t.Errorf("gRPC client got %v, %v", resp, err)
 	}

@@ -188,7 +188,7 @@ func newTapHandler(mu *sync.Mutex, agg *AuditAggregator) http.Handler {
 			return
 		}
 
-		body, err := ingest.ReadBody(w, r)
+		body, err := ingest.ReadBody(w, r, nil)
 		if err != nil {
 			http.Error(w, err.Error(), ingest.StatusCode(err))
 			return

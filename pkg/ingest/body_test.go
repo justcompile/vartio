@@ -47,7 +47,7 @@ func TestReadBodyLimits(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(c.body))
 			r.Header.Set("Content-Encoding", c.encoding)
-			got, err := ReadBody(httptest.NewRecorder(), r)
+			got, err := ReadBody(httptest.NewRecorder(), r, nil)
 			switch {
 			case c.want == 0 && (err != nil || len(got) != c.wantLen):
 				t.Fatalf("got %d bytes, err=%v; want %d bytes", len(got), err, c.wantLen)

@@ -19,6 +19,8 @@ type Metrics struct {
 	BytesSaved       atomic.Int64
 	UpstreamRequests atomic.Int64
 	UpstreamErrors   atomic.Int64
+	RequestsRefused  atomic.Int64
+	Crashes          atomic.Int64
 	piiScrubbed      map[engine.PIIType]*atomic.Int64
 }
 
@@ -94,6 +96,14 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 	fmt.Fprintf(w, "# HELP vartio_proxy_upstream_errors_total Total upstream HTTP forwarding failures.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_upstream_errors_total counter\n")
 	fmt.Fprintf(w, "vartio_proxy_upstream_errors_total %d\n", m.UpstreamErrors.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_requests_refused_total Requests refused because too much data was in progress. Clients should resend them.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_requests_refused_total counter\n")
+	fmt.Fprintf(w, "vartio_proxy_requests_refused_total %d\n", m.RequestsRefused.Load())
+
+	fmt.Fprintf(w, "# HELP vartio_proxy_crashes_total Requests that failed because of a bug in the proxy.\n")
+	fmt.Fprintf(w, "# TYPE vartio_proxy_crashes_total counter\n")
+	fmt.Fprintf(w, "vartio_proxy_crashes_total %d\n", m.Crashes.Load())
 
 	fmt.Fprintf(w, "# HELP vartio_proxy_pii_scrubbed_total Total PII and secret tokens hashed or redacted.\n")
 	fmt.Fprintf(w, "# TYPE vartio_proxy_pii_scrubbed_total counter\n")
