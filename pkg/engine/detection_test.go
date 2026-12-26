@@ -55,7 +55,7 @@ func TestNumericPII(t *testing.T) {
 		want PIIType // "" when the number must be left alone
 	}{
 		{`4111111111111111`, PIICreditCard},
-		{`4111111111111111110`, PIICreditCard}, // 19 digits, beyond float64 precision
+		{`6212345678901234569`, PIICreditCard}, // 19 digits, beyond float64 precision
 		{`198112189876`, PIISEPersonnummer},
 		{`5019010092`, PIINOFodselsnummer}, // 05019010092 without its leading zero
 		{`1767225600`, ""},                 // epoch seconds
