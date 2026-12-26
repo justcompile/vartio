@@ -246,6 +246,12 @@ Long IDs can look like card numbers, so a number must have a known card prefix, 
 
 About 3% of random 16-digit numbers still pass every check. They're masked, because a missed card is worse than a masked ID.
 
+#### Swedish and Norwegian IDs
+
+A *personnummer* or *fødselsnummer* must have valid check digits and a possible birth date: a real day, not in the future, and within the last 120 years. Coordination numbers and D-numbers count too.
+
+Some long numbers pass by chance, so those that are clearly something else are skipped: sizes and durations (`15078512323 bytes`, `free=`), decimals, phone numbers starting with `+`, and item IDs in links such as `/itm/` or `-198112189876.html`. IDs in paths such as `/users/198112189876` are still masked.
+
 #### IP addresses
 
 Public addresses are reported and hashed as `ipv4` or `ipv6`. Internal ones, such as private (`10.x`, `192.168.x`), loopback, link-local, and Kubernetes pod addresses, rarely identify anyone, so they're left alone and not reported. If yours do, for example on an office network, mask them with a rule:

@@ -178,7 +178,7 @@ func BuildGoldenDataset(wild []WildEntry, opts GeneratorOptions) GoldenDataset {
 		"123456-999X",                // Order code resembling HETU
 		"0112038-4",                  // Invalid Finnish Y-tunnus mod-11 check digit
 		"19811218-9871",              // Invalid Swedish Personnummer Luhn check digit
-		"15078550029",                // Invalid Norwegian Fødselsnummer k2 check digit
+		"15078512324",                // Invalid Norwegian Fødselsnummer k2 check digit
 		"FI21 1234 5600 0007 99",     // Invalid IBAN mod-97 checksum
 		"4111 1111 1111 1112",        // Invalid Visa Luhn checksum
 		"1733698800124",              // 13-digit Unix millisecond timestamp
@@ -236,7 +236,7 @@ func BuildGoldenDataset(wild []WildEntry, opts GeneratorOptions) GoldenDataset {
 		},
 		{
 			piiType: engine.PIINOFodselsnummer,
-			secret:  "15078550020",
+			secret:  "15078512323",
 			build: func(s string, seq int) map[string]any {
 				return map[string]any{"service": "vipps-no", "message": fmt.Sprintf("Vipps KYC lookup fnr=%s req=%d", s, seq)}
 			},

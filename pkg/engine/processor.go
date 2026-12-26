@@ -136,13 +136,10 @@ var (
 	acMatcher = ahocorasick.NewMatcher(append(acDict, stringsToBytes(secretTriggers)...))
 
 	// Compiled regexes (only invoked when Aho-Corasick or digit-count triggers hit)
-	emailRegex            = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
-	jwtRegex              = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
-	hetuRegex             = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
-	ytunnusRegex          = regexp.MustCompile(`\b\d{7}-\d\b`)
-	sePersonnummerRegex   = regexp.MustCompile(`\b(?:19|20)?\d{6}[-+]\d{4}\b`)
-	noFodselsRegex        = regexp.MustCompile(`\b\d{11}\b`)
-	sePersonnummer12Regex = regexp.MustCompile(`\b(?:19|20)\d{10}\b`)
+	emailRegex   = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
+	jwtRegex     = regexp.MustCompile(`eyJ[a-zA-Z0-9_\-]+\.eyJ[a-zA-Z0-9_\-]+\.[a-zA-Z0-9_\-]+`)
+	hetuRegex    = regexp.MustCompile(`\b\d{6}[-+ABCDEFYXWVU]\d{3}[0-9A-FHJ-NPR-Y]\b`)
+	ytunnusRegex = regexp.MustCompile(`\b\d{7}-\d\b`)
 	// One branch per country length: a looser pattern swallows a following word ("... 7466 SEK") and then fails validation.
 	ibanRegex = regexp.MustCompile(`\b(?:NO\d{2}(?:\s?\d{4}){2}\s?\d{3}|(?:FI|DK)\d{2}(?:\s?\d{4}){3}\s?\d{2}|EE\d{2}(?:\s?\d{4}){4}|DE\d{2}(?:\s?\d{4}){4}\s?\d{2}|SE\d{2}(?:\s?\d{4}){5})\b`)
 
@@ -274,108 +271,6 @@ func isValidFinnishYTunnus(candidate []byte) bool {
 	return actual == expected
 }
 
-// isValidSwedishPersonnummer validates Swedish 10- or 12-digit Personnummer / Samordningsnummer
-// using calendar/coordination bounds and the Luhn check digit on YYMMDDNNNN.
-func isValidSwedishPersonnummer(candidate []byte) bool {
-	var compact [12]byte
-	n := 0
-	for _, b := range candidate {
-		if b == '-' || b == '+' {
-			continue
-		}
-		if b < '0' || b > '9' || n >= 12 {
-			return false
-		}
-		compact[n] = b
-		n++
-	}
-	var ten []byte
-	switch n {
-	case 10:
-		ten = compact[:10]
-	case 12:
-		century := twoDigits(compact[0], compact[1])
-		if century != 19 && century != 20 {
-			return false
-		}
-		ten = compact[2:12]
-	default:
-		return false
-	}
-
-	month := twoDigits(ten[2], ten[3])
-	day := twoDigits(ten[4], ten[5])
-	validDay := (day >= 1 && day <= 31) || (day >= 61 && day <= 91)
-	if month < 1 || month > 12 || !validDay {
-		return false
-	}
-
-	sum := 0
-	for i := 0; i < 10; i++ {
-		d := int(ten[i] - '0')
-		if i%2 == 0 {
-			d *= 2
-			if d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-	}
-	return sum%10 == 0
-}
-
-// isValidNorwegianFodselsnummer validates 11-digit Norwegian Fødselsnummer and D-nummer
-// using calendar/D-number bounds and both official modulo-11 check digits (k1, k2).
-func isValidNorwegianFodselsnummer(candidate []byte) bool {
-	if len(candidate) != 11 {
-		return false
-	}
-	var d [11]int
-	for i := 0; i < 11; i++ {
-		v := int(candidate[i] - '0')
-		if v < 0 || v > 9 {
-			return false
-		}
-		d[i] = v
-	}
-
-	day := d[0]*10 + d[1]
-	month := d[2]*10 + d[3]
-	validDay := (day >= 1 && day <= 31) || (day >= 41 && day <= 71)
-	if month < 1 || month > 12 || !validDay {
-		return false
-	}
-
-	w1 := [9]int{3, 7, 6, 1, 8, 9, 4, 5, 2}
-	sum1 := 0
-	for i := 0; i < 9; i++ {
-		sum1 += d[i] * w1[i]
-	}
-	rem1 := sum1 % 11
-	k1 := 0
-	if rem1 != 0 {
-		k1 = 11 - rem1
-	}
-	if k1 == 10 || d[9] != k1 {
-		return false
-	}
-
-	w2 := [10]int{5, 4, 3, 2, 7, 6, 5, 4, 3, 2}
-	sum2 := 0
-	for i := 0; i < 10; i++ {
-		sum2 += d[i] * w2[i]
-	}
-	rem2 := sum2 % 11
-	k2 := 0
-	if rem2 != 0 {
-		k2 = 11 - rem2
-	}
-	if k2 == 10 || d[10] != k2 {
-		return false
-	}
-	return true
-}
-
 // isValidIBAN validates Nordic/EU IBANs (country-specific length + ISO 13616 mod-97).
 func isValidIBAN(candidate []byte) bool {
 	var compact [34]byte
@@ -442,10 +337,10 @@ func NormalizeTemplate(msg string) string {
 }
 
 // IsSafeField reports whether a field needs no scrubbing: known safe metadata (e.g. service, timestamp, status_code),
-// or a version number.
+// a version number, or a size or duration.
 func IsSafeField(k, val string) bool {
 	normK := normalizeKey(k)
-	return safeKeys[normK] || isVersionField(normK, val)
+	return safeKeys[normK] || isVersionField(normK, val) || isMeasureField(normK, val)
 }
 
 // ClassifySensitiveKey checks if key is a known sensitive field (e.g. email, client_ip, hetu) and returns its PIIType.
@@ -582,11 +477,8 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 				})
 			}
 			if digits >= 10 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
-				raw = sePersonnummerRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-					if isValidSwedishPersonnummer(m) {
-						return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
-					}
-					return m
+				raw = replaceNationalIDs(raw, sePersonnummerRegex, isValidSwedishPersonnummer, func(m []byte) []byte {
+					return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
 				})
 			}
 		}
@@ -600,19 +492,13 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 
 func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, actionFor func(PIIType) string) []byte {
 	if digits >= 11 && actionFor(PIINOFodselsnummer) != "" && actionFor(PIINOFodselsnummer) != "allow" {
-		raw = noFodselsRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidNorwegianFodselsnummer(m) {
-				return applyPIIReplacement(m, PIINOFodselsnummer, "[REDACTED_NO_FNR]", actionFor, res)
-			}
-			return m
+		raw = replaceNationalIDs(raw, noFodselsRegex, isValidNorwegianFodselsnummer, func(m []byte) []byte {
+			return applyPIIReplacement(m, PIINOFodselsnummer, "[REDACTED_NO_FNR]", actionFor, res)
 		})
 	}
 	if digits >= 12 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
-		raw = sePersonnummer12Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidSwedishPersonnummer(m) {
-				return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
-			}
-			return m
+		raw = replaceNationalIDs(raw, sePersonnummer12Regex, isValidSwedishPersonnummer, func(m []byte) []byte {
+			return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
 		})
 	}
 	if digits >= 13 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
@@ -772,7 +658,7 @@ func inspectMap(fields map[string]any, res *EventResult, topLevel bool, buildCle
 			}
 		}
 
-		if sv, isStr := v.(string); safeKeys[normK] || isStr && isVersionField(normK, sv) {
+		if safeKeys[normK] || isPlainNumberField(normK, v) {
 			if buildCleaned {
 				out[k] = v
 			}
@@ -954,12 +840,9 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 				return m
 			})
 			if digits >= 10 {
-				raw = sePersonnummerRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-					if isValidSwedishPersonnummer(m) {
-						res.addPII(PIISEPersonnummer)
-						return []byte("[REDACTED_SE_PNR]")
-					}
-					return m
+				raw = replaceNationalIDs(raw, sePersonnummerRegex, isValidSwedishPersonnummer, func([]byte) []byte {
+					res.addPII(PIISEPersonnummer)
+					return []byte("[REDACTED_SE_PNR]")
 				})
 			}
 		}
@@ -977,21 +860,15 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 
 func scanPureDigitPII(raw []byte, digits int, res *EventResult) []byte {
 	if digits >= 11 {
-		raw = noFodselsRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidNorwegianFodselsnummer(m) {
-				res.addPII(PIINOFodselsnummer)
-				return []byte("[REDACTED_NO_FNR]")
-			}
-			return m
+		raw = replaceNationalIDs(raw, noFodselsRegex, isValidNorwegianFodselsnummer, func([]byte) []byte {
+			res.addPII(PIINOFodselsnummer)
+			return []byte("[REDACTED_NO_FNR]")
 		})
 	}
 	if digits >= 12 {
-		raw = sePersonnummer12Regex.ReplaceAllFunc(raw, func(m []byte) []byte {
-			if isValidSwedishPersonnummer(m) {
-				res.addPII(PIISEPersonnummer)
-				return []byte("[REDACTED_SE_PNR]")
-			}
-			return m
+		raw = replaceNationalIDs(raw, sePersonnummer12Regex, isValidSwedishPersonnummer, func([]byte) []byte {
+			res.addPII(PIISEPersonnummer)
+			return []byte("[REDACTED_SE_PNR]")
 		})
 	}
 	if digits >= 13 {
