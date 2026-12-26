@@ -29,6 +29,12 @@ The script checks the download against the release's published SHA-256 checksums
 
 Run `vartio --version` to see which version you have.
 
+Releases after v0.0.2 are also signed. To check that an archive was built by this repository's release workflow, download it from the [releases page](https://github.com/justcompile/vartio/releases) and run this with the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <archive>.tar.gz --repo justcompile/vartio --signer-workflow justcompile/vartio/.github/workflows/release.yml
+```
+
 ### Build from Source
 
 ```bash

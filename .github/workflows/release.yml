@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: write # Publish the release
+      id-token: write # Sign the attestations
+      attestations: write # Store the attestations
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -32,6 +34,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      # The GoReleaser action uses cosign, when it's installed, to check GoReleaser's own signature.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v4.1.4
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
@@ -39,3 +45,9 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Records which workflow and commit built each archive. Check one with `gh attestation verify`.
+      - name: Attest release archives
+        uses: actions/attest@v4
+        with:
+          subject-checksums: dist/checksums.txt
