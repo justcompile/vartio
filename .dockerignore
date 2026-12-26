@@ -1,0 +1,3 @@
+# Only the binaries go into the image, and nothing else should reach the build
+*
+!image/

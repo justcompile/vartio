@@ -158,9 +158,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          # Gives this job its own cache, as it builds without cgo and the other job builds with it
+          cache-dependency-path: |
+            go.sum
+            Dockerfile
 
+      # Built the way releases are, so that the same binary can go into the image
       - name: Build vartio
-        run: go build -o vartio .
+        run: CGO_ENABLED=0 go build -ldflags "-s -w" -o vartio .
 
       - name: Create kind cluster
         uses: helm/kind-action@v1.15.1
@@ -300,3 +305,101 @@ jobs:
 
           # Also render human-readable table report into job logs
           ./vartio k8s --namespace staging --duration 3s --provider datadog --cloud aws-nat
+
+      - name: Build container image
+        run: |
+          mkdir image
+          cp vartio image/vartio-linux-amd64
+          docker build -t vartio:amd64 .
+          docker run --rm vartio:amd64 --version
+          kind load docker-image vartio:amd64 --name chart-testing
+
+      # The first proxy masks the logs and sends them to the second, which would mask, and count, anything it missed.
+      - name: Run the proxy from the image, locked down
+        run: |
+          kubectl create namespace proxy
+          kubectl -n proxy create configmap policy --from-file=policy.yaml=k8s-policy.yaml
+          kubectl -n proxy create secret generic headers --from-literal=VARTIO_HEADERS='Api-Key=example'
+
+          for name in upstream proxy; do
+            args='["proxy", "--dry-run"]'
+            if [ "$name" = proxy ]; then
+              args='["proxy", "--policy=/etc/vartio/policy.yaml", "--upstream=http://upstream:4318/v1/logs", "--log-format=json", "--shutdown-delay=2s"]'
+            fi
+            cat <<EOF | kubectl -n proxy apply -f -
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: $name
+          spec:
+            selector:
+              matchLabels: {app: $name}
+            template:
+              metadata:
+                labels: {app: $name}
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  seccompProfile: {type: RuntimeDefault}
+                containers:
+                  - name: vartio
+                    image: vartio:amd64
+                    imagePullPolicy: Never
+                    args: $args
+                    envFrom:
+                      - secretRef: {name: headers}
+                    readinessProbe:
+                      httpGet: {path: /readyz, port: 9090}
+                      periodSeconds: 1
+                    livenessProbe:
+                      httpGet: {path: /healthz, port: 9090}
+                    resources:
+                      limits: {memory: 1Gi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities: {drop: [ALL]}
+                    volumeMounts:
+                      - {name: policy, mountPath: /etc/vartio}
+                volumes:
+                  - name: policy
+                    configMap: {name: policy}
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: $name
+          spec:
+            selector: {app: $name}
+            ports:
+              - {name: http, port: 4318}
+              - {name: metrics, port: 9090}
+          EOF
+          done
+          kubectl -n proxy rollout status deployment/upstream deployment/proxy --timeout=60s
+
+          # A connection made before Kubernetes has finished setting up a service can hang for minutes, while a new one
+          # works, so the client first keeps trying until each address answers.
+          kubectl -n proxy run client --image=busybox:1.36 --restart=Never --command -- sh -c '
+            for address in proxy:4318 proxy:9090 upstream:4318 upstream:9090; do
+              until timeout 2 wget -q -O /dev/null "http://$address/readyz"; do sleep 0.5; done
+            done
+            for i in $(seq 100); do echo "{\"message\":\"customer$i@nordiccorp.fi HETU 131052-308T IBAN FI2112345600000785\"}"; done > /tmp/logs
+            wget -q -O- --header "Content-Type: application/x-ndjson" --post-file /tmp/logs http://proxy:4318/v1/logs
+            wget -q -O- http://proxy:9090/metrics | sed "s/^/proxy /"
+            wget -q -O- http://upstream:9090/metrics | sed "s/^/upstream /"'
+          kubectl -n proxy wait pod/client --for=jsonpath='{.status.phase}'=Succeeded --timeout=60s
+          kubectl -n proxy logs client > image-metrics.txt
+
+          grep "^proxy vartio_proxy_events_forwarded_total 100$" image-metrics.txt
+          grep '^proxy vartio_proxy_pii_scrubbed_total{type="hetu"} 100$' image-metrics.txt
+          grep "^upstream vartio_proxy_events_received_total 100$" image-metrics.txt
+          if grep "^upstream vartio_proxy_pii_scrubbed_total" image-metrics.txt | grep -v " 0$"; then
+            echo "Personal data reached the upstream"
+            exit 1
+          fi
+
+      - name: Show the proxy's logs
+        if: failure()
+        run: kubectl -n proxy get pods; kubectl -n proxy logs client --tail=20; kubectl -n proxy logs -l app=proxy --tail=50
