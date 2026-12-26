@@ -25,6 +25,11 @@ profile.cov
 # Binaries for the container image
 /image/
 
+# Docs site
+/docs/public/
+/docs/resources/
+.hugo_build.lock
+
 # Dependency directories (remove the comment below to include it)
 # vendor/
 

@@ -1,0 +1,50 @@
+baseURL: https://justcompile.github.io/vartio/
+title: vartio
+locale: en
+enableRobotsTXT: true
+disableKinds: [taxonomy, term, rss]
+
+module:
+  imports:
+    - path: github.com/imfing/hextra
+
+markup:
+  goldmark:
+    renderer:
+      unsafe: true # Allows the <br> in the command tables
+    extensions:
+      typographer:
+        disable: true # It turns the -- of flags into a dash
+  highlight:
+    noClasses: false
+
+menu:
+  main:
+    - name: Documentation
+      pageRef: /docs
+      weight: 1
+    - name: Reference
+      pageRef: /docs/reference
+      weight: 2
+    - name: Search
+      weight: 3
+      params:
+        type: search
+    - name: GitHub
+      weight: 4
+      url: https://github.com/justcompile/vartio
+      params:
+        icon: github
+
+params:
+  description: Local log cost audits, and detection and masking of Nordic and EU personal data
+  version: latest # The release workflow sets this to the version being released
+  navbar:
+    displayTitle: true
+    displayLogo: false
+  footer:
+    displayCopyright: false
+    displayPoweredBy: false
+  highlight:
+    copy:
+      enable: true
