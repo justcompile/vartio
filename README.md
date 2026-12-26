@@ -5,7 +5,7 @@
 `vartio` is a single-binary, read-only Go CLI that inspects your logs locally in memory—never sending telemetry or customer data over the network—to surface:
 
 - **Log bloat & cost savings:** Identifies repetitive health checks (`/healthz`, `/ready`, `/readyz`, `/livez`) and `DEBUG`/`TRACE` noise, normalizes log templates, and extrapolates 30-day ingestion spend and potential savings.
-- **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
+- **EU / Nordic GDPR & secrets risks:** Detects unmasked IPv4 & IPv6 addresses, plain-text emails, credit cards (Luhn), JWT tokens, passwords, API keys and other credentials, Nordic/EU IBANs (`FI`, `SE`, `NO`, `DK`, `EE`, `DE` with ISO 13616 mod-97), **Finnish Personal Identity Codes (`HETU` / *Henkilötunnus*)** (mod-31), **Finnish Business IDs (`Y-tunnus`)** (weighted mod-11), **Swedish *Personnummer*** (Luhn), and **Norwegian *Fødselsnummer*** (dual mod-11).
 - **Exportable policy & inline edge gateway:** Generates a ready-to-use YAML policy (`--export-config`) with drop rules from detected noise and PII rules for every supported type, and enforces it in flight with `vartio proxy` (OTLP/HTTP, OTLP/gRPC, JSON/NDJSON, and Prometheus `/metrics`).
 
 ---
@@ -212,6 +212,24 @@ pii_rules:
   - type: email
     action: hash
     unless: 'env == "sandbox"'
+```
+
+#### Secrets
+
+The `secret` type covers credentials, found in three ways:
+
+- **Field names:** `password`, `client_secret`, `x-api-key`, `github_token`, `Authorization`, `Cookie`, and similar, including nested fields.
+- **Text:** the same names as `key=value`, `key: value`, or embedded JSON, plus `Bearer`/`Basic` credentials and passwords in URLs such as `postgres://user:password@host`.
+- **Known formats:** private keys, and AWS, GitHub, GitLab, Slack, Stripe, Google, npm, SendGrid, Hugging Face, OpenAI, and Anthropic keys.
+
+Detection relies on names and formats, so treat it as a safety net. It can't recognise a secret with neither (`tried hunter2`), and skips an unquoted, letters-only value after a colon and a space (`password: letmein`), because messages like `password: incorrect` look the same. A private key split over several log lines is only masked on its first line.
+
+Policies exported by v0.0.1 or earlier have no `secret` rule. The proxy and `vartio validate` warn about any type a policy doesn't cover; re-export the policy, or add:
+
+```yaml
+pii_rules:
+  - type: secret
+    action: redact
 ```
 
 Available expression variables: `service`, `level`, `message`, `class`, `status_code`, `latency_ms`, `error`, `env`, `trace_id`, `bytes`, and `fields["<key>"]`.

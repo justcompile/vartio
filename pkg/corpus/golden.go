@@ -284,6 +284,13 @@ func BuildGoldenDataset(wild []WildEntry, opts GeneratorOptions) GoldenDataset {
 			},
 		},
 		{
+			piiType: engine.PIISecret,
+			secret:  "hunter2",
+			build: func(s string, seq int) map[string]any {
+				return map[string]any{"service": "erp-sync", "message": fmt.Sprintf("dial postgres://sync:%s@erp-db:5432/ledger failed attempt=%d", s, seq)}
+			},
+		},
+		{
 			piiType: engine.PIIEmail,
 			secret:  "dpo.audit+fi@nordic-ledger.eu",
 			build: func(s string, seq int) map[string]any {

@@ -136,6 +136,18 @@ func DefaultPolicy() Policy {
 	}
 }
 
+// UncoveredPIITypes returns the PII types that no rule mentions. They pass through unmasked, which is easy to miss
+// when a policy was exported before a type existed.
+func (p Policy) UncoveredPIITypes() []PIIType {
+	var out []PIIType
+	for _, t := range AllPIITypes() {
+		if !slices.ContainsFunc(p.PIIRules, func(r PIIRedactRule) bool { return r.Type == t }) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 type compiledDropRule struct {
 	name        string
 	action      string // "drop", "sample", "keep"

@@ -146,6 +146,8 @@ func piiLabel(t PIIType) string {
 		return "Valid Nordic/EU IBANs"
 	case engine.PIICreditCard:
 		return "Credit card numbers"
+	case engine.PIISecret:
+		return "Passwords, API keys, and other secrets"
 	default:
 		return string(t)
 	}
