@@ -220,11 +220,11 @@ func secretKinds(hits []int, raw []byte) secretKind {
 // in postgres://app:hunter2@db.example.fi, "hunter2@db.example.fi" would otherwise be taken for an email.
 // JWTs are left for the JWT detector, so they keep their own type and policy rule.
 func scrubSecrets(raw []byte, kinds secretKind, mask func([]byte) []byte) []byte {
-	replace := func(kind secretKind, re *regexp.Regexp, pick func(groups [][]byte) int) {
+	replace := func(kind secretKind, find func([]byte) [][]int, pick func(groups [][]byte) int) {
 		if kinds&kind == 0 {
 			return
 		}
-		raw = replaceGroup(re, raw, func(groups [][]byte) int {
+		raw = replaceGroup(find(raw), raw, func(groups [][]byte) int {
 			g := pick(groups)
 			if g >= 0 && (isNotASecret(string(groups[g])) || isJWT(string(groups[g]))) {
 				return -1
@@ -233,24 +233,27 @@ func scrubSecrets(raw []byte, kinds secretKind, mask func([]byte) []byte) []byte
 		}, mask)
 	}
 	whole := func([][]byte) int { return 0 }
+	all := func(re *regexp.Regexp) func([]byte) [][]int {
+		return func(raw []byte) [][]int { return re.FindAllSubmatchIndex(raw, -1) }
+	}
 
-	replace(kindPEM, pemRegex, whole)
-	replace(kindKnownFormat, knownTokenRegex, whole)
-	replace(kindURL, urlPasswordRegex, func([][]byte) int { return 1 })
-	replace(kindAuth, authHeaderRegex, func(g [][]byte) int {
+	replace(kindPEM, all(pemRegex), whole)
+	replace(kindKnownFormat, all(knownTokenRegex), whole)
+	replace(kindURL, all(urlPasswordRegex), func([][]byte) int { return 1 })
+	replace(kindAuth, all(authHeaderRegex), func(g [][]byte) int {
 		if looksRandom(string(g[2])) {
 			return 2
 		}
 		return -1
 	})
-	replace(kindAuth, authSchemeRegex, func(g [][]byte) int {
+	replace(kindAuth, all(authSchemeRegex), func(g [][]byte) int {
 		if v := string(g[2]); isBasicCredential(v) || len(g[1]) == len("bearer") && looksRandom(v) {
 			return 2
 		}
 		return -1
 	})
-	replace(kindCookie, cookieRegex, func([][]byte) int { return 1 })
-	replace(kindKeyValue, keyValueRegex, func(g [][]byte) int {
+	replace(kindCookie, all(cookieRegex), func([][]byte) int { return 1 })
+	replace(kindKeyValue, findKeyValues, func(g [][]byte) int {
 		value := 3
 		for value < 6 && g[value] == nil {
 			value++
@@ -270,11 +273,11 @@ func scrubSecrets(raw []byte, kinds secretKind, mask func([]byte) []byte) []byte
 	return raw
 }
 
-// replaceGroup replaces the submatch chosen by pick (0 for the whole match, negative to skip) in every match of re.
-func replaceGroup(re *regexp.Regexp, raw []byte, pick func(groups [][]byte) int, mask func([]byte) []byte) []byte {
+// replaceGroup replaces the submatch chosen by pick (0 for the whole match, negative to skip) in every match.
+func replaceGroup(matches [][]int, raw []byte, pick func(groups [][]byte) int, mask func([]byte) []byte) []byte {
 	var out []byte
 	last := 0
-	for _, loc := range re.FindAllSubmatchIndex(raw, -1) {
+	for _, loc := range matches {
 		groups := make([][]byte, len(loc)/2)
 		for i := range groups {
 			if loc[2*i] >= 0 {

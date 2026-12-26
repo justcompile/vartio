@@ -150,10 +150,8 @@ var (
 		`|(?:^|[\s"'=(\[])(?:[a-z]+://[^\s/]+|[^\s"'=/]*[.:][^\s"'=/]*)?(?:/ready|(?:/api(?:/v\d+)?|/actuator)?/health(?:/(?:live|ready|liveness|readiness|startup))?)/?(?:[^A-Za-z0-9_/%.-]|\.?(?:\s|$))`)
 
 	// Template normalization regexes
-	uuidRegex   = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
-	isoTSRegex  = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
-	numRegex    = regexp.MustCompile(`\b\d+\b`)
-	spacesRegex = regexp.MustCompile(`\s+`)
+	uuidRegex  = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	isoTSRegex = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
 
 	// Expected compact IBAN lengths per ISO 13616 country code
 	ibanCountryLengths = map[string]int{
@@ -390,7 +388,7 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 
 	if len(hits) == 0 {
 		if digits >= 11 {
-			raw = scanPureDigitPIIWithAction(raw, digits, res, actionFor)
+			raw = scanPureDigitPIIWithAction(raw, numberShapes(raw), res, actionFor)
 			return string(raw)
 		}
 		return s
@@ -402,8 +400,14 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 		})
 	}
 
+	var shapes shape
+	if digits > 0 {
+		shapes = numberShapes(raw)
+	}
+
 	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
 	for _, id := range hits {
+		before := raw
 		switch {
 		case id >= TrigHealthz && id <= TrigLivez:
 			if checkedProbe || !probePathRegex.MatchString(s) {
@@ -436,20 +440,26 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 					return applyPIIReplacement(m, PIIJWT, "[REDACTED_JWT]", actionFor, res)
 				})
 			}
-		case id == TrigDot && !checkedIPv4 && digits >= 4:
+		case id == TrigDot && !checkedIPv4:
 			checkedIPv4 = true
+			if shapes&shapeIPv4 == 0 {
+				continue
+			}
 			raw = replaceIPv4(raw, func(m []byte, t PIIType) []byte {
 				return applyPIIReplacement(m, t, "[REDACTED_"+strings.ToUpper(string(t))+"]", actionFor, res)
 			})
 		case id == TrigColon && !checkedIPv6:
 			checkedIPv6 = true
-			if bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7 {
+			if mayHoldIPv6(raw) {
 				raw = replaceIPv6(raw, func(m []byte, t PIIType) []byte {
 					return applyPIIReplacement(m, t, "[REDACTED_"+strings.ToUpper(string(t))+"]", actionFor, res)
 				})
 			}
-		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN && digits >= 11:
+		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN:
 			checkedIBAN = true
+			if shapes&shapeIBAN == 0 {
+				continue
+			}
 			if actionFor(PIIIBAN) != "" && actionFor(PIIIBAN) != "allow" {
 				raw = ibanRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 					if isValidIBAN(m) {
@@ -458,9 +468,9 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 					return m
 				})
 			}
-		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep && digits >= 8:
+		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep:
 			checkedNordicSep = true
-			if actionFor(PIIHetu) != "" && actionFor(PIIHetu) != "allow" {
+			if shapes&shapeHetu != 0 && actionFor(PIIHetu) != "" && actionFor(PIIHetu) != "allow" {
 				raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 					if isValidFinnishHetu(m) {
 						return applyPIIReplacement(m, PIIHetu, "[REDACTED_HETU]", actionFor, res)
@@ -468,7 +478,9 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 					return m
 				})
 			}
-			if actionFor(PIIYTunnus) != "" && actionFor(PIIYTunnus) != "allow" {
+			shapes = shapes.refresh(before, raw)
+			before = raw
+			if shapes&shapeYTunnus != 0 && actionFor(PIIYTunnus) != "" && actionFor(PIIYTunnus) != "allow" {
 				raw = ytunnusRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 					if isValidFinnishYTunnus(m) {
 						return applyPIIReplacement(m, PIIYTunnus, "[REDACTED_YTUNNUS]", actionFor, res)
@@ -476,32 +488,41 @@ func inspectStringWithAction(s string, res *EventResult, actionFor func(PIIType)
 					return m
 				})
 			}
-			if digits >= 10 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
+			shapes = shapes.refresh(before, raw)
+			before = raw
+			if shapes&shapeDashedPNR != 0 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
 				raw = replaceNationalIDs(raw, sePersonnummerRegex, isValidSwedishPersonnummer, func(m []byte) []byte {
 					return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
 				})
 			}
 		}
+		if digits > 0 {
+			shapes = shapes.refresh(before, raw)
+		}
 	}
 
 	if digits >= 11 {
-		raw = scanPureDigitPIIWithAction(raw, digits, res, actionFor)
+		raw = scanPureDigitPIIWithAction(raw, shapes, res, actionFor)
 	}
 	return string(raw)
 }
 
-func scanPureDigitPIIWithAction(raw []byte, digits int, res *EventResult, actionFor func(PIIType) string) []byte {
-	if digits >= 11 && actionFor(PIINOFodselsnummer) != "" && actionFor(PIINOFodselsnummer) != "allow" {
+func scanPureDigitPIIWithAction(raw []byte, shapes shape, res *EventResult, actionFor func(PIIType) string) []byte {
+	before := raw
+	if shapes&shapeRun11 != 0 && actionFor(PIINOFodselsnummer) != "" && actionFor(PIINOFodselsnummer) != "allow" {
 		raw = replaceNationalIDs(raw, noFodselsRegex, isValidNorwegianFodselsnummer, func(m []byte) []byte {
 			return applyPIIReplacement(m, PIINOFodselsnummer, "[REDACTED_NO_FNR]", actionFor, res)
 		})
 	}
-	if digits >= 12 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
+	shapes = shapes.refresh(before, raw)
+	before = raw
+	if shapes&shapeRun12 != 0 && actionFor(PIISEPersonnummer) != "" && actionFor(PIISEPersonnummer) != "allow" {
 		raw = replaceNationalIDs(raw, sePersonnummer12Regex, isValidSwedishPersonnummer, func(m []byte) []byte {
 			return applyPIIReplacement(m, PIISEPersonnummer, "[REDACTED_SE_PNR]", actionFor, res)
 		})
 	}
-	if digits >= 13 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
+	shapes = shapes.refresh(before, raw)
+	if shapes&shapeCard != 0 && actionFor(PIICreditCard) != "" && actionFor(PIICreditCard) != "allow" {
 		raw = replaceCards(raw, func(m []byte) []byte {
 			return applyPIIReplacement(m, PIICreditCard, "[REDACTED_CARD]", actionFor, res)
 		})
@@ -752,7 +773,7 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 	hits := acMatcher.MatchThreadSafe(raw)
 	if len(hits) == 0 {
 		if digits >= 11 {
-			raw = scanPureDigitPII(raw, digits, res)
+			raw = scanPureDigitPII(raw, numberShapes(raw), res)
 			if buildCleaned {
 				return string(raw)
 			}
@@ -768,9 +789,15 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 		})
 	}
 
+	var shapes shape
+	if digits > 0 {
+		shapes = numberShapes(raw)
+	}
+
 	var checkedEmail, checkedJWT, checkedIPv4, checkedIPv6, checkedIBAN, checkedNordicSep, checkedProbe bool
 
 	for _, id := range hits {
+		before := raw
 		switch {
 		case id >= TrigHealthz && id <= TrigLivez:
 			if checkedProbe || !probePathRegex.MatchString(s) {
@@ -805,18 +832,24 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 				return []byte("[REDACTED_JWT]")
 			})
 
-		case id == TrigDot && !checkedIPv4 && digits >= 4:
+		case id == TrigDot && !checkedIPv4:
 			checkedIPv4 = true
+			if shapes&shapeIPv4 == 0 {
+				continue
+			}
 			raw = replaceIPv4(raw, res.hashExternalIP)
 
 		case id == TrigColon && !checkedIPv6:
 			checkedIPv6 = true
-			if bytes.Contains(raw, []byte("::")) || bytes.Count(raw, []byte(":")) >= 7 {
+			if mayHoldIPv6(raw) {
 				raw = replaceIPv6(raw, res.hashExternalIP)
 			}
 
-		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN && digits >= 11:
+		case id >= TrigIBANStart && id <= TrigIBANEnd && !checkedIBAN:
 			checkedIBAN = true
+			if shapes&shapeIBAN == 0 {
+				continue
+			}
 			raw = ibanRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
 				if isValidIBAN(m) {
 					res.addPII(PIIIBAN)
@@ -825,33 +858,44 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 				return m
 			})
 
-		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep && digits >= 8:
+		case id >= TrigHetuSepStart && id <= TrigHetuSepEnd && !checkedNordicSep:
 			checkedNordicSep = true
-			raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-				if isValidFinnishHetu(m) {
-					res.addPII(PIIHetu)
-					return []byte("[REDACTED_HETU]")
-				}
-				return m
-			})
-			raw = ytunnusRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
-				if isValidFinnishYTunnus(m) {
-					res.addPII(PIIYTunnus)
-					return []byte("[REDACTED_YTUNNUS]")
-				}
-				return m
-			})
-			if digits >= 10 {
+			if shapes&shapeHetu != 0 {
+				raw = hetuRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidFinnishHetu(m) {
+						res.addPII(PIIHetu)
+						return []byte("[REDACTED_HETU]")
+					}
+					return m
+				})
+			}
+			shapes = shapes.refresh(before, raw)
+			before = raw
+			if shapes&shapeYTunnus != 0 {
+				raw = ytunnusRegex.ReplaceAllFunc(raw, func(m []byte) []byte {
+					if isValidFinnishYTunnus(m) {
+						res.addPII(PIIYTunnus)
+						return []byte("[REDACTED_YTUNNUS]")
+					}
+					return m
+				})
+			}
+			shapes = shapes.refresh(before, raw)
+			before = raw
+			if shapes&shapeDashedPNR != 0 {
 				raw = replaceNationalIDs(raw, sePersonnummerRegex, isValidSwedishPersonnummer, func([]byte) []byte {
 					res.addPII(PIISEPersonnummer)
 					return []byte("[REDACTED_SE_PNR]")
 				})
 			}
 		}
+		if digits > 0 {
+			shapes = shapes.refresh(before, raw)
+		}
 	}
 
 	if digits >= 11 {
-		raw = scanPureDigitPII(raw, digits, res)
+		raw = scanPureDigitPII(raw, shapes, res)
 	}
 
 	if buildCleaned {
@@ -860,20 +904,24 @@ func inspectString(s string, res *EventResult, buildCleaned bool) string {
 	return s
 }
 
-func scanPureDigitPII(raw []byte, digits int, res *EventResult) []byte {
-	if digits >= 11 {
+func scanPureDigitPII(raw []byte, shapes shape, res *EventResult) []byte {
+	before := raw
+	if shapes&shapeRun11 != 0 {
 		raw = replaceNationalIDs(raw, noFodselsRegex, isValidNorwegianFodselsnummer, func([]byte) []byte {
 			res.addPII(PIINOFodselsnummer)
 			return []byte("[REDACTED_NO_FNR]")
 		})
 	}
-	if digits >= 12 {
+	shapes = shapes.refresh(before, raw)
+	before = raw
+	if shapes&shapeRun12 != 0 {
 		raw = replaceNationalIDs(raw, sePersonnummer12Regex, isValidSwedishPersonnummer, func([]byte) []byte {
 			res.addPII(PIISEPersonnummer)
 			return []byte("[REDACTED_SE_PNR]")
 		})
 	}
-	if digits >= 13 {
+	shapes = shapes.refresh(before, raw)
+	if shapes&shapeCard != 0 {
 		raw = replaceCards(raw, func([]byte) []byte {
 			res.addPII(PIICreditCard)
 			return []byte("[REDACTED_CARD]")
@@ -958,14 +1006,14 @@ func normalizeTemplateTokens(msg string, secrets secretKind) string {
 	if secrets != 0 {
 		msg = string(scrubSecrets([]byte(msg), secrets, func([]byte) []byte { return []byte("<SECRET>") }))
 	}
-	var hasAt, hasDot, hasColon, hasSep, hasMultiSpace bool
-	digits := 0
+	var hasAt, hasDot, hasColon, hasMultiSpace bool
+	hasDigit := false
 	prevSpace := false
 	for i := 0; i < len(msg); i++ {
 		c := msg[i]
 		switch {
 		case c >= '0' && c <= '9':
-			digits++
+			hasDigit = true
 			prevSpace = false
 		case c == '@':
 			hasAt = true
@@ -975,9 +1023,6 @@ func normalizeTemplateTokens(msg string, secrets secretKind) string {
 			prevSpace = false
 		case c == ':':
 			hasColon = true
-			prevSpace = false
-		case c == '-' || c == '+':
-			hasSep = true
 			prevSpace = false
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
 			if prevSpace || c != ' ' {
@@ -989,52 +1034,79 @@ func normalizeTemplateTokens(msg string, secrets secretKind) string {
 		}
 	}
 
-	hasDigit := digits > 0
 	t := strings.TrimSpace(msg)
 	if !hasDigit && !hasAt && !hasColon && !strings.Contains(t, "eyJ") {
 		if hasMultiSpace {
-			return spacesRegex.ReplaceAllString(t, " ")
+			return collapseSpaces(t)
 		}
 		return t
 	}
 
-	if hasDigit && hasSep && hasColon {
-		t = isoTSRegex.ReplaceAllString(t, "<TS>")
+	var shapes shape
+	if hasDigit {
+		shapes = numberShapes(t)
 	}
-	if hasDigit && hasSep {
-		t = uuidRegex.ReplaceAllString(t, "<UUID>")
+	replace := func(re *regexp.Regexp, placeholder string) {
+		before := t
+		t = re.ReplaceAllString(t, placeholder)
+		if hasDigit && t != before {
+			shapes = numberShapes(t)
+		}
+	}
+	if shapes&shapeISODate != 0 && hasColon {
+		replace(isoTSRegex, "<TS>")
+	}
+	if hasDigit && strings.Count(t, "-") >= 4 {
+		replace(uuidRegex, "<UUID>")
 	}
 	if hasAt && hasDot {
-		t = emailRegex.ReplaceAllString(t, "<EMAIL>")
+		replace(emailRegex, "<EMAIL>")
 	}
 	if hasDot && strings.Contains(t, "eyJ") {
-		t = jwtRegex.ReplaceAllString(t, "<JWT>")
+		replace(jwtRegex, "<JWT>")
 	}
-	if hasDigit && hasDot {
-		t = ipv4Regex.ReplaceAllString(t, "<IP>")
+	if shapes&shapeIPv4 != 0 {
+		replace(ipv4Regex, "<IP>")
 	}
-	if hasColon && (strings.Contains(t, "::") || strings.Count(t, ":") >= 7) {
-		t = ipv6Regex.ReplaceAllString(t, "<IPV6>")
+	if hasColon && mayHoldIPv6(t) {
+		replace(ipv6Regex, "<IPV6>")
+	}
+	if shapes&shapeIBAN != 0 {
+		replace(ibanRegex, "<IBAN>")
+	}
+	if shapes&shapeHetu != 0 {
+		replace(hetuRegex, "<HETU>")
+	}
+	if shapes&shapeYTunnus != 0 {
+		replace(ytunnusRegex, "<YTUNNUS>")
+	}
+	if shapes&shapeDashedPNR != 0 {
+		replace(sePersonnummerRegex, "<SE_PNR>")
 	}
 	if hasDigit {
-		t = ibanRegex.ReplaceAllString(t, "<IBAN>")
-		// Not gated on hasSep: the century marker is a letter for anyone born from 2000 (e.g. 131052A308T).
-		if digits >= 9 {
-			t = hetuRegex.ReplaceAllString(t, "<HETU>")
-		}
-		if hasSep {
-			t = ytunnusRegex.ReplaceAllString(t, "<YTUNNUS>")
-			t = sePersonnummerRegex.ReplaceAllString(t, "<SE_PNR>")
-		}
-		t = numRegex.ReplaceAllString(t, "<NUM>")
+		t = replaceNumbers(t)
 	}
 	if hasMultiSpace {
-		t = spacesRegex.ReplaceAllString(t, " ")
+		t = collapseSpaces(t)
 	}
 	return t
 }
 
 func normalizeTemplate(msg string) string {
+	// Only the start of the result is kept, so the start of a long message is enough. The cut is made at a space, to
+	// keep tokens whole. The full message is used if so little is left that the cut could show, or if there may be a
+	// secret, as one that is cut short might not be recognised.
+	const enough = 2048
+	if len(msg) > enough {
+		if cut := strings.LastIndexByte(msg[:enough], ' '); cut > 0 {
+			start := []byte(msg[:cut])
+			if secretKinds(acMatcher.MatchThreadSafe(start), start) == 0 {
+				if t := normalizeTemplateTokens(msg[:cut], 0); len(t) >= 256 {
+					return t[:69] + "..."
+				}
+			}
+		}
+	}
 	raw := []byte(msg)
 	t := normalizeTemplateTokens(msg, secretKinds(acMatcher.MatchThreadSafe(raw), raw))
 	if len(t) > 72 {
